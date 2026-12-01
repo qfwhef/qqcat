@@ -261,6 +261,94 @@
           {{ currentRow.deleted_at || "-" }}
         </el-descriptions-item>
       </el-descriptions>
+      <template v-if="detailImages.length">
+        <el-divider content-position="left"
+          >图片预览（{{ detailImages.length }}）</el-divider
+        >
+        <div class="detail-image-grid">
+          <div
+            v-for="img in detailImages"
+            :key="`${currentRow?.id}-${img.index}-${img.cache_key}`"
+            class="detail-image-card"
+          >
+            <div class="detail-image-stage">
+              <el-image
+                v-if="img.can_preview && img.preview_url && !failedImageIndexes[img.index]"
+                class="detail-image-thumb"
+                :src="img.preview_url"
+                :preview-src-list="previewSrcList"
+                :initial-index="previewIndexOf(img.preview_url)"
+                fit="contain"
+                preview-teleported
+                hide-on-click-modal
+                @error="markImageFailed(img.index)"
+              >
+                <template #placeholder>
+                  <div class="detail-image-placeholder">图片加载中...</div>
+                </template>
+                <template #error>
+                  <div class="detail-image-placeholder">
+                    图片加载失败或已失效
+                  </div>
+                </template>
+              </el-image>
+              <div v-else class="detail-image-placeholder">
+                <span v-if="img.expired">
+                  已超过 {{ img.retention_days || 3 }} 天保存期，本地缓存已删除
+                </span>
+                <span v-else>图片暂不可用（未缓存或原链接已失效）</span>
+              </div>
+            </div>
+            <div class="detail-image-meta">
+              <div class="detail-image-tags">
+                <el-tag
+                  v-if="img.cached && !failedImageIndexes[img.index]"
+                  type="success"
+                  size="small"
+                >
+                  本地缓存
+                </el-tag>
+                <el-tag
+                  v-else-if="img.can_preview && !failedImageIndexes[img.index]"
+                  type="primary"
+                  size="small"
+                >
+                  3天内拉取
+                </el-tag>
+                <el-tag v-else-if="img.expired" type="info" size="small">
+                  已过期
+                </el-tag>
+                <el-tag v-else type="warning" size="small">已失效</el-tag>
+                <el-tag
+                  v-if="img.source === 'quoted'"
+                  type="info"
+                  size="small"
+                  effect="plain"
+                >
+                  引用
+                </el-tag>
+                <span v-if="img.size_bytes" class="detail-image-size">
+                  {{ formatBytes(img.size_bytes) }}
+                </span>
+              </div>
+              <div class="detail-image-actions">
+                <span v-if="img.summary" class="detail-image-summary">
+                  {{ img.summary }}
+                </span>
+                <a
+                  v-if="img.can_preview && img.preview_url && !failedImageIndexes[img.index]"
+                  class="detail-image-link"
+                  :href="img.preview_url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  新窗口打开
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </template>
       <el-divider content-position="left">标准化文本</el-divider>
       <pre class="json-block">{{ currentRow?.content_text || "" }}</pre>
       <el-divider content-position="left">引用文本</el-divider>
@@ -341,6 +429,58 @@ const detailVisible = ref(false);
 const editVisible = ref(false);
 const currentRow = ref<any>(null);
 const editingRow = ref<any>(null);
+const failedImageIndexes = ref<Record<number, boolean>>({});
+
+interface MessageImageItem {
+  index: number;
+  cache_key: string;
+  source: "content" | "quoted" | string;
+  summary?: string;
+  file_name?: string;
+  original_url: string;
+  cached: boolean;
+  expired: boolean;
+  can_preview: boolean;
+  retention_days?: number;
+  preview_url: string;
+  mime_type?: string;
+  size_bytes?: number | null;
+  saved_at?: string | null;
+}
+
+const detailImages = computed<MessageImageItem[]>(() =>
+  Array.isArray(currentRow.value?.images) ? currentRow.value.images : [],
+);
+
+const previewSrcList = computed<string[]>(() =>
+  detailImages.value
+    .filter(
+      (item) =>
+        item.can_preview &&
+        Boolean(item.preview_url) &&
+        !failedImageIndexes.value[item.index],
+    )
+    .map((item) => item.preview_url),
+);
+
+const previewIndexOf = (url: string) => {
+  const idx = previewSrcList.value.indexOf(url);
+  return idx >= 0 ? idx : 0;
+};
+
+const markImageFailed = (index: number) => {
+  failedImageIndexes.value = {
+    ...failedImageIndexes.value,
+    [index]: true,
+  };
+};
+
+const formatBytes = (bytes?: number | null) => {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+};
 const timePreset = ref<
   | "all"
   | "last_24h"
@@ -529,6 +669,7 @@ const clearSelectedSession = async () => {
 };
 
 const openDetail = async (row: any) => {
+  failedImageIndexes.value = {};
   currentRow.value =
     activeTab.value === "group"
       ? await adminApi.getGroupMessageDetail(Number(filters.session_id), row.id)
@@ -790,6 +931,91 @@ onBeforeUnmount(() => {
 
 .compact-filter-form {
   margin: 8px 0;
+}
+
+.detail-image-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 12px;
+}
+
+.detail-image-card {
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  background: #f8fafc;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.detail-image-stage {
+  height: 170px;
+  background: #f1f5f9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px;
+}
+
+.detail-image-thumb {
+  width: 100%;
+  height: 100%;
+  cursor: zoom-in;
+}
+
+.detail-image-placeholder {
+  color: #64748b;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+  padding: 12px;
+}
+
+.detail-image-meta {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: #fff;
+  border-top: 1px solid #e5e7eb;
+}
+
+.detail-image-tags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.detail-image-size {
+  font-size: 12px;
+  color: #64748b;
+  margin-left: auto;
+}
+
+.detail-image-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.detail-image-summary {
+  color: #475569;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.detail-image-link {
+  color: #2563eb;
+  text-decoration: none;
+  flex-shrink: 0;
+}
+
+.detail-image-link:hover {
+  text-decoration: underline;
 }
 
 :deep(.page-card > .el-card__body) {

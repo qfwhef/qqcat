@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 import subprocess
 import time
@@ -36,6 +37,7 @@ from ..core.constants import (
 )
 from ..core.logging import get_logger
 from ..infrastructure.database import database, dumps_json, loads_json
+from ..infrastructure.image_cache_store import ImageCacheStore
 from ..infrastructure.runtime_config_store import RuntimeConfigStore
 from ..infrastructure.session_store import session_store
 from ..tools import ToolRegistry
@@ -105,6 +107,7 @@ class AdminService:
         minecraft_service: MinecraftService,
         scheduled_task_service: ScheduledTaskService,
         tools: ToolRegistry,
+        image_cache_store: ImageCacheStore | None = None,
     ) -> None:
         self.runtime_config_store = runtime_config_store
         self.secret_service = secret_service
@@ -112,6 +115,7 @@ class AdminService:
         self.minecraft_service = minecraft_service
         self.scheduled_task_service = scheduled_task_service
         self.tools = tools
+        self.image_cache_store = image_cache_store or scheduled_task_service.image_cache_store
 
     def get_overview(self) -> dict[str, Any]:
         since = datetime.now() - timedelta(hours=24)
@@ -1355,7 +1359,217 @@ class AdminService:
         )
         if not row:
             raise ValueError("消息不存在")
+        row["images"] = self._extract_message_images(
+            row,
+            session_type=session_type,
+            session_id=session_id,
+            message_id=message_id,
+        )
         return row
+
+    async def get_message_image_file(
+        self,
+        *,
+        session_type: str,
+        session_id: int,
+        message_id: int,
+        image_index: int,
+    ) -> tuple[Path, str]:
+        row = session_store.get_message_for_admin(
+            session_type=session_type,
+            session_id=session_id,
+            message_id=message_id,
+        )
+        if not row:
+            raise ValueError("消息不存在")
+        images = self._extract_message_images(
+            row,
+            session_type=session_type,
+            session_id=session_id,
+            message_id=message_id,
+        )
+        if image_index < 0 or image_index >= len(images):
+            raise ValueError("图片不存在")
+
+        target = images[image_index]
+        original_url = str(target.get("original_url") or "").strip()
+        cached = self.image_cache_store.get_cached_record(original_url)
+        if cached is not None:
+            return Path(cached["path"]), str(cached["mime_type"])
+        if target.get("expired"):
+            retention_days = int(target.get("retention_days") or 3)
+            raise FileNotFoundError(f"图片已超过 {retention_days} 天保存期并已清理")
+
+        downloaded = await self.image_cache_store.cache_url(original_url)
+        if downloaded is None:
+            raise FileNotFoundError("图片未缓存或原链接已失效")
+        return Path(downloaded["path"]), str(downloaded["mime_type"])
+
+    def _extract_message_images(
+        self,
+        row: dict[str, Any],
+        *,
+        session_type: str,
+        session_id: int,
+        message_id: int,
+    ) -> list[dict[str, Any]]:
+        ordered_entries: list[dict[str, Any]] = []
+        by_url: dict[str, dict[str, Any]] = {}
+
+        def _add_entry(
+            url: str,
+            *,
+            source: str,
+            summary: str = "",
+            file_name: str = "",
+            file_size: int | None = None,
+        ) -> None:
+            normalized = html.unescape(str(url or "")).strip()
+            if not self.image_cache_store.is_http_url(normalized):
+                return
+            existing = by_url.get(normalized)
+            if existing is not None:
+                if not existing["summary"] and summary:
+                    existing["summary"] = summary
+                if not existing["file_name"] and file_name:
+                    existing["file_name"] = file_name
+                if existing["file_size"] is None and file_size is not None:
+                    existing["file_size"] = file_size
+                return
+            entry = {
+                "url": normalized,
+                "source": source,
+                "summary": summary,
+                "file_name": file_name,
+                "file_size": file_size,
+            }
+            by_url[normalized] = entry
+            ordered_entries.append(entry)
+
+        raw_payload = row.get("raw_message_json")
+        if isinstance(raw_payload, str):
+            raw_payload = loads_json(raw_payload, {})
+        if isinstance(raw_payload, dict):
+            raw_message_text = str(raw_payload.get("raw_message") or "")
+            for item in self._parse_cq_images(raw_message_text):
+                _add_entry(
+                    item["url"],
+                    source="content",
+                    summary=item["summary"],
+                    file_name=item["file_name"],
+                    file_size=item["file_size"],
+                )
+            segments = raw_payload.get("message") or raw_payload.get("segments")
+            if isinstance(segments, list):
+                for seg in segments:
+                    if not isinstance(seg, dict) or seg.get("type") != "image":
+                        continue
+                    data = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                    size_raw = data.get("file_size")
+                    size_val = int(size_raw) if str(size_raw or "").isdigit() else None
+                    _add_entry(
+                        str(data.get("url") or ""),
+                        source="content",
+                        summary=html.unescape(str(data.get("summary") or "")).strip(),
+                        file_name=html.unescape(str(data.get("file") or "")).strip(),
+                        file_size=size_val,
+                    )
+
+        quoted_text = str(row.get("quoted_text") or "")
+        quoted_urls = [
+            html.unescape(u).strip()
+            for u in re.findall(r"\[图片:(https?://[^\]]+)\]", quoted_text)
+        ]
+        quoted_url_set = set(quoted_urls)
+
+        content_text = str(row.get("content_text") or "")
+        for u in re.findall(r"\[图片:(https?://[^\]]+)\]", content_text):
+            normalized = html.unescape(u).strip()
+            _add_entry(
+                normalized,
+                source="quoted" if normalized in quoted_url_set else "content",
+            )
+
+        for u in quoted_urls:
+            _add_entry(u, source="quoted")
+
+        is_expired_by_age = self._is_message_image_expired(row.get("created_at"))
+        ttl_days = max(1, round(self.image_cache_store.ttl_seconds / 86400))
+
+        result: list[dict[str, Any]] = []
+        for idx, entry in enumerate(ordered_entries):
+            url = entry["url"]
+            cached_rec = self.image_cache_store.get_cached_record(url)
+            cached = cached_rec is not None
+            expired = (not cached) and is_expired_by_age
+            can_preview = cached or (not expired)
+            saved_at_text = (
+                datetime.fromtimestamp(float(cached_rec["saved_at"])).strftime("%Y-%m-%d %H:%M:%S")
+                if cached_rec
+                else None
+            )
+            result.append(
+                {
+                    "index": idx,
+                    "cache_key": self.image_cache_store.cache_key_for_url(url),
+                    "source": entry["source"],
+                    "summary": entry["summary"],
+                    "file_name": entry["file_name"],
+                    "original_url": url,
+                    "cached": cached,
+                    "expired": expired,
+                    "can_preview": can_preview,
+                    "retention_days": ttl_days,
+                    "preview_url": (
+                        f"/admin/messages/{session_type}/{session_id}/{message_id}/images/{idx}"
+                        if can_preview
+                        else ""
+                    ),
+                    "mime_type": str(cached_rec["mime_type"]) if cached_rec else "",
+                    "size_bytes": int(cached_rec["size_bytes"]) if cached_rec else entry["file_size"],
+                    "saved_at": saved_at_text,
+                }
+            )
+        return result
+
+    @staticmethod
+    def _parse_cq_images(raw_message: str) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        if not raw_message:
+            return items
+        for match in re.finditer(r"\[CQ:image,([^\]]+)\]", raw_message):
+            body = match.group(1)
+            url_match = re.search(r"(?:^|,)url=([^,\]]+)", body)
+            if not url_match:
+                continue
+            url = html.unescape(url_match.group(1).strip())
+            summary_match = re.search(r"(?:^|,)summary=([^,\]]*)", body)
+            file_match = re.search(r"(?:^|,)file=([^,\]]+)", body)
+            size_match = re.search(r"(?:^|,)file_size=(\d+)", body)
+            items.append(
+                {
+                    "url": url,
+                    "summary": html.unescape(summary_match.group(1).strip()) if summary_match else "",
+                    "file_name": html.unescape(file_match.group(1).strip()) if file_match else "",
+                    "file_size": int(size_match.group(1)) if size_match else None,
+                }
+            )
+        return items
+
+    def _is_message_image_expired(self, created_at: Any) -> bool:
+        if not created_at:
+            return False
+        parsed: datetime | None = None
+        if isinstance(created_at, datetime):
+            parsed = created_at
+        else:
+            raw = str(created_at).strip().replace("T", " ")
+            try:
+                parsed = datetime.fromisoformat(raw)
+            except ValueError:
+                return False
+        now = datetime.now(parsed.tzinfo) if parsed.tzinfo else datetime.now()
+        return (now - parsed).total_seconds() > self.image_cache_store.ttl_seconds
 
     def update_message(
         self,

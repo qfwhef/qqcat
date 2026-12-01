@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from ..adapters.onebot import MessageParser
 from ..application.admin_auth_service import AdminAuthService
@@ -15,6 +16,7 @@ from ..application.minecraft_service import MinecraftService
 from ..application.secret_service import SecretService, secret_service
 from ..application.scheduled_task_service import ScheduledTaskService
 from ..core.config import settings
+from ..infrastructure.image_cache_store import ImageCacheStore
 from ..infrastructure.runtime_config_store import RuntimeConfigStore, runtime_config_store
 from ..infrastructure.session_store import SessionStore, session_store
 from ..tools import ToolRegistry
@@ -23,6 +25,7 @@ from ..tools import ToolRegistry
 @dataclass(slots=True)
 class AppContainer:
     parser: MessageParser
+    image_cache_store: ImageCacheStore
     session_store: SessionStore
     runtime_config_store: RuntimeConfigStore
     secret_service: SecretService
@@ -40,12 +43,28 @@ class AppContainer:
 _container: AppContainer | None = None
 
 
+def _build_image_cache_store() -> ImageCacheStore:
+    project_root = Path(__file__).resolve().parents[3]
+    cache_dir = Path(settings.image_cache_dir)
+    if not cache_dir.is_absolute():
+        cache_dir = project_root / cache_dir
+    return ImageCacheStore(
+        cache_dir=cache_dir,
+        ttl_seconds=settings.image_cache_ttl_seconds,
+        max_bytes=settings.image_cache_max_bytes,
+        model_max_bytes=settings.image_model_max_bytes,
+        max_total_bytes=settings.image_cache_max_total_bytes,
+        timeout_seconds=settings.image_download_timeout_seconds,
+    )
+
+
 def get_container() -> AppContainer:
     global _container
     if _container is not None:
         return _container
 
     parser = MessageParser()
+    image_cache_store = _build_image_cache_store()
     admin_auth_service = AdminAuthService(secret_service)
     admin_auth_service.bootstrap()
     tools = ToolRegistry(secret_service)
@@ -59,16 +78,21 @@ def get_container() -> AppContainer:
         parser=parser,
         tools=tools,
         secret_service_instance=secret_service,
+        image_cache_store=image_cache_store,
     )
     chat_service = ChatService(
         parser=parser,
         session_store=session_store,
         command_service=command_service,
         ai_service=ai_service,
+        image_cache_store=image_cache_store,
     )
     config_service = ConfigService(runtime_config_store=runtime_config_store)
     minecraft_service = MinecraftService(secret_service)
-    scheduled_task_service = ScheduledTaskService(ai_service=ai_service)
+    scheduled_task_service = ScheduledTaskService(
+        ai_service=ai_service,
+        image_cache_store=image_cache_store,
+    )
     admin_service = AdminService(
         runtime_config_store=runtime_config_store,
         secret_service=secret_service,
@@ -76,10 +100,12 @@ def get_container() -> AppContainer:
         minecraft_service=minecraft_service,
         scheduled_task_service=scheduled_task_service,
         tools=tools,
+        image_cache_store=image_cache_store,
     )
 
     _container = AppContainer(
         parser=parser,
+        image_cache_store=image_cache_store,
         session_store=session_store,
         runtime_config_store=runtime_config_store,
         secret_service=secret_service,

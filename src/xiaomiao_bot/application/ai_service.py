@@ -73,6 +73,7 @@ class AIService:
         parser: MessageParser,
         tools: ToolRegistry,
         secret_service_instance: SecretService | None = None,
+        image_cache_store: ImageCacheStore | None = None,
     ) -> None:
         self.session_store = session_store
         self.runtime_config_store = runtime_config_store
@@ -86,16 +87,21 @@ class AIService:
         self.tools_disabled_at: float | None = None
         self.enable_tools = True
         self._summary_locks: MutableMapping[str, asyncio.Lock] = {}
-        project_root = Path(__file__).resolve().parents[3]
-        cache_dir = Path(settings.image_cache_dir)
-        if not cache_dir.is_absolute():
-            cache_dir = project_root / cache_dir
-        self.image_cache_store = ImageCacheStore(
-            cache_dir=cache_dir,
-            ttl_seconds=settings.image_cache_ttl_seconds,
-            max_bytes=settings.image_cache_max_bytes,
-            timeout_seconds=settings.image_download_timeout_seconds,
-        )
+        if image_cache_store is not None:
+            self.image_cache_store = image_cache_store
+        else:
+            project_root = Path(__file__).resolve().parents[3]
+            cache_dir = Path(settings.image_cache_dir)
+            if not cache_dir.is_absolute():
+                cache_dir = project_root / cache_dir
+            self.image_cache_store = ImageCacheStore(
+                cache_dir=cache_dir,
+                ttl_seconds=settings.image_cache_ttl_seconds,
+                max_bytes=settings.image_cache_max_bytes,
+                model_max_bytes=settings.image_model_max_bytes,
+                max_total_bytes=settings.image_cache_max_total_bytes,
+                timeout_seconds=settings.image_download_timeout_seconds,
+            )
 
     def get_default_reply_rate(self) -> int:
         return self.runtime_config_store.get_int(CFG_DEFAULT_REPLY_RATE, settings.default_reply_rate)

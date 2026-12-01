@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from ...application.prompt_defaults import (
@@ -1009,6 +1010,31 @@ async def get_group_message_detail(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
+@router.get("/messages/group/{session_id}/{message_id}/images/{image_index}")
+async def get_group_message_image(
+    session_id: int,
+    message_id: int,
+    image_index: int,
+    request: Request,
+    x_admin_token: str | None = Header(default=None),
+) -> FileResponse:
+    _get_current_admin(request, x_admin_token)
+    try:
+        file_path, mime_type = await get_container().admin_service.get_message_image_file(
+            session_type="group",
+            session_id=session_id,
+            message_id=message_id,
+            image_index=image_index,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return FileResponse(
+        path=file_path,
+        media_type=mime_type,
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
 @router.put("/messages/group/{session_id}/{message_id}")
 async def update_group_message(
     session_id: int,
@@ -1154,6 +1180,31 @@ async def get_private_message_detail(
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.get("/messages/private/{session_id}/{message_id}/images/{image_index}")
+async def get_private_message_image(
+    session_id: int,
+    message_id: int,
+    image_index: int,
+    request: Request,
+    x_admin_token: str | None = Header(default=None),
+) -> FileResponse:
+    _get_current_admin(request, x_admin_token)
+    try:
+        file_path, mime_type = await get_container().admin_service.get_message_image_file(
+            session_type="private",
+            session_id=session_id,
+            message_id=message_id,
+            image_index=image_index,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return FileResponse(
+        path=file_path,
+        media_type=mime_type,
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 @router.put("/messages/private/{session_id}/{message_id}")

@@ -18,6 +18,7 @@ from ..adapters.onebot import MessageParser, build_text_messages, enrich_reply_c
 from ..core.config import settings
 from ..core.logging import get_logger
 from ..domain.models import ChatHandleResult
+from ..infrastructure.image_cache_store import ImageCacheStore
 from ..infrastructure.session_store import SessionStore
 from .ai_service import AIService
 from .command_service import CommandService
@@ -96,11 +97,13 @@ class ChatService:
         session_store: SessionStore,
         command_service: CommandService,
         ai_service: AIService,
+        image_cache_store: ImageCacheStore | None = None,
     ) -> None:
         self.parser = parser
         self.session_store = session_store
         self.command_service = command_service
         self.ai_service = ai_service
+        self.image_cache_store = image_cache_store or ai_service.image_cache_store
         self._session_queue_locks: dict[str, asyncio.Lock] = {}
         self._session_latest_tokens: dict[str, int] = {}
         self._session_token_counter = 0
@@ -196,6 +199,7 @@ class ChatService:
         is_at_me = self.parser.check_at_bot(bot, event)
         msg = await self.parser.parse_message(bot, event)
         msg = await enrich_reply_context(bot, event, msg)
+        self._schedule_received_image_caching(event, msg)
         logger.info(
             "📨 收到消息: user_id=%s group_id=%s at_me=%s content=%s",
             getattr(event, "user_id", ""),
@@ -261,6 +265,18 @@ class ChatService:
     @staticmethod
     def _is_private_event(event: Event) -> bool:
         return getattr(event, "group_id", None) in {None, ""}
+
+    def _schedule_received_image_caching(self, event: Event, msg: str) -> None:
+        urls: list[str] = []
+        for url in self.parser.extract_image_urls(event):
+            if url not in urls:
+                urls.append(url)
+        for url in re.findall(r"\[图片:(https?://[^\]]+)\]", msg or ""):
+            normalized = url.strip()
+            if normalized and normalized not in urls:
+                urls.append(normalized)
+        if urls:
+            self.image_cache_store.schedule_cache_urls(urls)
 
     @staticmethod
     def _strip_leading_bot_mention(msg: str) -> str:

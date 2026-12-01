@@ -19,8 +19,10 @@ from ..core.config import settings
 from ..core.logging import get_logger
 from ..core.message_delivery_stats import build_message_delivery_stats
 from ..infrastructure.database import database, dumps_json, loads_json
+from ..infrastructure.image_cache_store import ImageCacheStore
 
 logger = get_logger("定时任务")
+_IMAGE_CACHE_CLEANUP_JOB_ID = "system_image_cache_cleanup"
 
 
 @dataclass(slots=True)
@@ -54,8 +56,13 @@ class _ScheduledTaskEvent:
 class ScheduledTaskService:
     """Runtime scheduler backed by MySQL."""
 
-    def __init__(self, ai_service: AIService) -> None:
+    def __init__(
+        self,
+        ai_service: AIService,
+        image_cache_store: ImageCacheStore | None = None,
+    ) -> None:
         self.ai_service = ai_service
+        self.image_cache_store = image_cache_store or ai_service.image_cache_store
         self.timezone = ZoneInfo("Asia/Shanghai")
         self.scheduler = AsyncIOScheduler(timezone=self.timezone)
         self._started = False
@@ -97,6 +104,7 @@ class ScheduledTaskService:
         if self._started:
             return
         self._ensure_table()
+        await self._run_image_cache_cleanup()
         await self.reload_active_tasks()
         self.scheduler.start()
         self._started = True
@@ -111,6 +119,8 @@ class ScheduledTaskService:
 
     async def reload_active_tasks(self) -> None:
         for job in list(self.scheduler.get_jobs()):
+            if str(job.id).startswith("system_"):
+                continue
             self.scheduler.remove_job(job.id)
         rows = database.fetch_all(
             """
@@ -123,6 +133,24 @@ class ScheduledTaskService:
         )
         for row in rows:
             self._schedule_row(row)
+        self._schedule_system_jobs()
+
+    def _schedule_system_jobs(self) -> None:
+        interval_seconds = max(300, int(settings.image_cache_cleanup_interval_seconds))
+        self.scheduler.add_job(
+            self._run_image_cache_cleanup,
+            trigger=IntervalTrigger(seconds=interval_seconds, timezone=self.timezone),
+            id=_IMAGE_CACHE_CLEANUP_JOB_ID,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+
+    async def _run_image_cache_cleanup(self) -> None:
+        try:
+            await self.image_cache_store.cleanup_expired_async(force=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("定时清理图片缓存失败: %s", exc)
 
     def list_tasks(
         self,

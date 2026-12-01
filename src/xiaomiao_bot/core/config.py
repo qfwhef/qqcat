@@ -114,8 +114,15 @@ class Settings:
 
     max_history: int = 100
     image_cache_dir: str = os.getenv("IMAGE_CACHE_DIR", ".cache/qq_images")
-    image_cache_ttl_seconds: int = int(os.getenv("IMAGE_CACHE_TTL_SECONDS", "86400"))
-    image_cache_max_bytes: int = int(os.getenv("IMAGE_CACHE_MAX_BYTES", str(2 * 1024 * 1024)))
+    image_cache_ttl_seconds: int = int(os.getenv("IMAGE_CACHE_TTL_SECONDS", str(3 * 24 * 60 * 60)))
+    image_cache_max_bytes: int = int(os.getenv("IMAGE_CACHE_MAX_BYTES", str(10 * 1024 * 1024)))
+    image_model_max_bytes: int = int(os.getenv("IMAGE_MODEL_MAX_BYTES", str(2 * 1024 * 1024)))
+    image_cache_max_total_bytes: int = int(
+        os.getenv("IMAGE_CACHE_MAX_TOTAL_BYTES", str(500 * 1024 * 1024))
+    )
+    image_cache_cleanup_interval_seconds: int = int(
+        os.getenv("IMAGE_CACHE_CLEANUP_INTERVAL_SECONDS", "3600")
+    )
     image_download_timeout_seconds: int = int(os.getenv("IMAGE_DOWNLOAD_TIMEOUT_SECONDS", "12"))
     meme_dir: str = os.getenv("MEME_DIR", "data/memes")
     meme_reply_rate: int = int(os.getenv("MEME_REPLY_RATE", "35"))
