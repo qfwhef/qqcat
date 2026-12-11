@@ -4,7 +4,7 @@
       <div>
         <div class="page-title">AI 运行配置</div>
         <div class="page-subtitle">
-          管理模型、摘要策略、消息窗口和外部通知配置
+          管理模型、摘要策略、图片缓存、消息窗口和外部通知配置
           <span class="runtime-updated">最后同步：{{ lastUpdatedText }}</span>
         </div>
       </div>
@@ -308,6 +308,178 @@
 
         <el-card class="page-card runtime-panel runtime-panel-full">
           <template #header>
+            <div class="panel-header-bar">
+              <div class="panel-header-left">
+                <div class="panel-title">图片本地缓存</div>
+                <div class="banner-status image-status-pill" :class="{ active: form.enable_image_cache }">
+                  <i class="state-dot" />
+                  <span>{{ imageCacheSummaryText }}</span>
+                </div>
+              </div>
+              <div class="panel-header-actions">
+                <el-button size="small" :loading="loadingImageStats" @click="loadImageCacheStats">
+                  刷新统计
+                </el-button>
+                <el-button
+                  size="small"
+                  :loading="cleaningImages"
+                  @click="handleCleanupImageCache"
+                >
+                  立即清理过期
+                </el-button>
+                <el-button
+                  size="small"
+                  type="danger"
+                  plain
+                  :loading="clearingImages"
+                  @click="handleClearImageCache"
+                >
+                  清空全部缓存
+                </el-button>
+                <el-button
+                  size="small"
+                  type="primary"
+                  :loading="savingImageCache"
+                  @click="saveImageCacheConfig"
+                >
+                  保存图片配置
+                </el-button>
+              </div>
+            </div>
+          </template>
+
+          <div class="image-stats-banner">
+            <div class="image-stats-grid">
+              <div class="image-stat-cell">
+                <span>当前已缓存图片</span>
+                <strong>
+                  {{ imageCacheStats.file_count }} 张
+                  <el-tag
+                    v-if="imageCacheStats.expired_count > 0"
+                    size="small"
+                    type="warning"
+                    style="margin-left: 6px; vertical-align: middle"
+                  >
+                    含 {{ imageCacheStats.expired_count }} 张待清理
+                  </el-tag>
+                </strong>
+              </div>
+              <div class="image-stat-cell">
+                <span>已占用磁盘空间</span>
+                <strong>
+                  {{ formatBytes(imageCacheStats.total_bytes) }} / {{ imageCacheStats.max_total_mb }} MB
+                </strong>
+                <el-progress
+                  class="image-usage-bar"
+                  :percentage="imageUsagePercent"
+                  :stroke-width="6"
+                  :status="imageUsageStatus"
+                />
+              </div>
+              <div class="image-stat-cell">
+                <span>缓存目录</span>
+                <code class="image-dir-code" :title="imageCacheStats.cache_dir">
+                  {{ imageCacheStats.cache_dir || "-" }}
+                </code>
+              </div>
+              <div class="image-stat-cell">
+                <span>最近清理时间</span>
+                <strong>{{ imageCacheStats.last_cleanup_at || "尚未执行" }}</strong>
+                <small>当前定时每 {{ imageCacheStats.cleanup_interval_minutes }} 分钟检查一次</small>
+              </div>
+            </div>
+          </div>
+
+          <div class="image-cache-controls">
+            <div class="switch-row" :class="{ active: form.enable_image_cache }">
+              <div>
+                <div class="switch-label">自动落盘保存收到图片</div>
+                <div class="switch-help">
+                  开启后自动在后台保存 QQ 图片到本地磁盘，支持后台消息详情直接预览与模型复用；关闭后不再新写入磁盘
+                </div>
+              </div>
+              <el-switch v-model="form.enable_image_cache" />
+            </div>
+
+            <div class="image-scope-box">
+              <div>
+                <div class="switch-label">缓存生效范围</div>
+                <div class="switch-help">控制哪些会话收到的图片会自动保存到本地</div>
+              </div>
+              <div class="scope-toggle scope-toggle-3">
+                <button
+                  type="button"
+                  class="scope-option"
+                  :class="{ active: form.image_cache_scope === 'all' }"
+                  @click="form.image_cache_scope = 'all'"
+                >
+                  全部会话
+                </button>
+                <button
+                  type="button"
+                  class="scope-option"
+                  :class="{ active: form.image_cache_scope === 'group' }"
+                  @click="form.image_cache_scope = 'group'"
+                >
+                  仅群聊
+                </button>
+                <button
+                  type="button"
+                  class="scope-option"
+                  :class="{ active: form.image_cache_scope === 'private' }"
+                  @click="form.image_cache_scope = 'private'"
+                >
+                  仅私聊
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="image-cache-metrics">
+            <el-form-item label="保存天数（天）">
+              <el-input-number
+                v-model="form.image_cache_ttl_days"
+                :min="1"
+                :max="365"
+                :step="1"
+                style="width: 100%"
+              />
+            </el-form-item>
+            <el-form-item label="单张图片上限（MB）">
+              <el-input-number
+                v-model="form.image_cache_max_mb"
+                :min="1"
+                :max="100"
+                :step="1"
+                style="width: 100%"
+              />
+            </el-form-item>
+            <el-form-item label="总容量上限（MB）">
+              <el-input-number
+                v-model="form.image_cache_max_total_mb"
+                :min="50"
+                :max="10240"
+                :step="50"
+                style="width: 100%"
+              />
+            </el-form-item>
+            <el-form-item label="定时清理间隔（分钟）">
+              <el-input-number
+                v-model="form.image_cache_cleanup_interval_minutes"
+                :min="5"
+                :max="1440"
+                :step="15"
+                style="width: 100%"
+              />
+            </el-form-item>
+          </div>
+          <div class="panel-footnote">
+            生效规则：保存后立即热更新生效并同步调整后台定时清理间隔；超过保存天数或超出总容量上限时，系统会按最早缓存时间自动清理旧图片。关闭后已存在且未过期的本地缓存仍可在消息详情中预览。
+          </div>
+        </el-card>
+
+        <el-card class="page-card runtime-panel runtime-panel-full">
+          <template #header>
             <div class="panel-title">Minecraft 通知</div>
           </template>
           <el-form-item label="通知群白名单">
@@ -329,13 +501,17 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { CircleCheckFilled, Connection, MagicStick } from '@element-plus/icons-vue'
 
 import { adminApi } from '../api/admin'
 
 const loading = ref(false)
 const saving = ref(false)
+const savingImageCache = ref(false)
+const loadingImageStats = ref(false)
+const cleaningImages = ref(false)
+const clearingImages = ref(false)
 const testingAi = ref(false)
 const textFallbackRaw = ref('')
 const visionFallbackRaw = ref('')
@@ -389,7 +565,31 @@ const form = reactive({
   summary_cooldown_seconds: 90,
   summary_min_new_messages: 12,
   max_history: 100,
+  enable_image_cache: true,
+  image_cache_scope: 'all' as 'all' | 'group' | 'private',
+  image_cache_ttl_days: 3,
+  image_cache_max_mb: 10,
+  image_cache_max_total_mb: 500,
+  image_cache_cleanup_interval_minutes: 60,
   log_level: 'INFO',
+})
+
+const imageCacheStats = reactive({
+  cache_dir: '',
+  enabled: true,
+  scope: 'all',
+  ttl_days: 3,
+  max_mb: 10,
+  max_total_mb: 500,
+  cleanup_interval_minutes: 60,
+  file_count: 0,
+  expired_count: 0,
+  orphan_count: 0,
+  valid_bytes: 0,
+  total_bytes: 0,
+  max_total_bytes: 500 * 1024 * 1024,
+  usage_percent: 0,
+  last_cleanup_at: null as string | null,
 })
 
 const parseLines = (raw: string) =>
@@ -405,8 +605,63 @@ const lastUpdatedText = computed(() => {
 
 const toolStateText = computed(() => (form.enable_tools ? "工具调用已开启" : "工具调用已关闭"))
 const summaryScopeText = computed(() => (form.summary_only_group ? "仅群聊" : "群聊 + 私聊"))
+const imageCacheScopeText = computed(() => {
+  if (form.image_cache_scope === 'group') return '仅群聊'
+  if (form.image_cache_scope === 'private') return '仅私聊'
+  return '全部会话'
+})
+const imageCacheSummaryText = computed(() =>
+  form.enable_image_cache
+    ? `已开启 · ${imageCacheScopeText.value} · 保留 ${form.image_cache_ttl_days} 天`
+    : '已关闭自动落盘',
+)
+const imageUsagePercent = computed(() =>
+  Math.max(0, Math.min(100, Math.round(Number(imageCacheStats.usage_percent || 0)))),
+)
+const imageUsageStatus = computed(() => {
+  if (imageUsagePercent.value >= 95) return 'exception'
+  if (imageUsagePercent.value >= 80) return 'warning'
+  return undefined
+})
 const fallbackTextCount = computed(() => parseLines(textFallbackRaw.value).length)
 const fallbackVisionCount = computed(() => parseLines(visionFallbackRaw.value).length)
+
+const formatBytes = (bytes?: number | null) => {
+  const safe = Number(bytes || 0)
+  if (safe <= 0) return '0 B'
+  if (safe < 1024) return `${safe} B`
+  if (safe < 1024 * 1024) return `${(safe / 1024).toFixed(1)} KB`
+  return `${(safe / (1024 * 1024)).toFixed(2)} MB`
+}
+
+const applyImageStats = (stats: any) => {
+  if (!stats || typeof stats !== 'object') return
+  imageCacheStats.cache_dir = String(stats.cache_dir || '')
+  imageCacheStats.enabled = Boolean(stats.enabled)
+  imageCacheStats.scope = String(stats.scope || 'all')
+  imageCacheStats.ttl_days = Number(stats.ttl_days ?? 3)
+  imageCacheStats.max_mb = Number(stats.max_mb ?? 10)
+  imageCacheStats.max_total_mb = Number(stats.max_total_mb ?? 500)
+  imageCacheStats.cleanup_interval_minutes = Number(stats.cleanup_interval_minutes ?? 60)
+  imageCacheStats.file_count = Number(stats.file_count ?? 0)
+  imageCacheStats.expired_count = Number(stats.expired_count ?? 0)
+  imageCacheStats.orphan_count = Number(stats.orphan_count ?? 0)
+  imageCacheStats.valid_bytes = Number(stats.valid_bytes ?? 0)
+  imageCacheStats.total_bytes = Number(stats.total_bytes ?? 0)
+  imageCacheStats.max_total_bytes = Number(stats.max_total_bytes ?? 500 * 1024 * 1024)
+  imageCacheStats.usage_percent = Number(stats.usage_percent ?? 0)
+  imageCacheStats.last_cleanup_at = stats.last_cleanup_at ? String(stats.last_cleanup_at) : null
+}
+
+const loadImageCacheStats = async () => {
+  loadingImageStats.value = true
+  try {
+    const stats = await adminApi.getImageCacheStats()
+    applyImageStats(stats)
+  } finally {
+    loadingImageStats.value = false
+  }
+}
 
 const setSummaryScope = (onlyGroup: boolean) => {
   form.summary_only_group = onlyGroup
@@ -415,7 +670,10 @@ const setSummaryScope = (onlyGroup: boolean) => {
 const loadData = async () => {
   loading.value = true
   try {
-    const data = await adminApi.getRuntimeConfig()
+    const [data, stats] = await Promise.all([
+      adminApi.getRuntimeConfig(),
+      adminApi.getImageCacheStats().catch(() => null),
+    ])
     form.ai_base_url = data.ai_base_url || ''
     form.text_model = data.text_model || ''
     form.vision_model = data.vision_model || ''
@@ -436,6 +694,13 @@ const loadData = async () => {
     form.summary_cooldown_seconds = Number(data.summary_cooldown_seconds ?? 90)
     form.summary_min_new_messages = Number(data.summary_min_new_messages ?? 12)
     form.max_history = Number(data.max_history ?? 100)
+    form.enable_image_cache = data.enable_image_cache !== undefined ? Boolean(data.enable_image_cache) : true
+    const rawScope = String(data.image_cache_scope || 'all').toLowerCase()
+    form.image_cache_scope = rawScope === 'group' || rawScope === 'private' ? rawScope : 'all'
+    form.image_cache_ttl_days = Number(data.image_cache_ttl_days ?? 3)
+    form.image_cache_max_mb = Number(data.image_cache_max_mb ?? 10)
+    form.image_cache_max_total_mb = Number(data.image_cache_max_total_mb ?? 500)
+    form.image_cache_cleanup_interval_minutes = Number(data.image_cache_cleanup_interval_minutes ?? 60)
     form.log_level = data.log_level ?? 'INFO'
     minecraftNotifyGroupsRaw.value = Array.isArray(data.minecraft_notify_groups)
       ? data.minecraft_notify_groups.join('\n')
@@ -446,13 +711,87 @@ const loadData = async () => {
     visionFallbackRaw.value = Array.isArray(data.vision_model_fallback)
       ? data.vision_model_fallback.join('\n')
       : ''
+    if (stats) {
+      applyImageStats(stats)
+    }
     lastUpdatedAt.value = new Date()
   } finally {
     loading.value = false
   }
 }
 
+const validateImageCacheConfig = () => {
+  if (Number(form.image_cache_max_total_mb) < Number(form.image_cache_max_mb)) {
+    ElMessage.warning('图片缓存总容量上限不能小于单张图片上限')
+    return false
+  }
+  return true
+}
+
+const saveImageCacheConfig = async () => {
+  if (!validateImageCacheConfig()) return
+  savingImageCache.value = true
+  try {
+    await adminApi.updateRuntimeConfig({
+      enable_image_cache: form.enable_image_cache,
+      image_cache_scope: form.image_cache_scope,
+      image_cache_ttl_days: Number(form.image_cache_ttl_days || 3),
+      image_cache_max_mb: Number(form.image_cache_max_mb || 10),
+      image_cache_max_total_mb: Number(form.image_cache_max_total_mb || 500),
+      image_cache_cleanup_interval_minutes: Number(form.image_cache_cleanup_interval_minutes || 60),
+    })
+    ElMessage.success('图片缓存配置已保存并热更新生效')
+    await loadData()
+  } finally {
+    savingImageCache.value = false
+  }
+}
+
+const handleCleanupImageCache = async () => {
+  cleaningImages.value = true
+  try {
+    const res = await adminApi.cleanupImageCache()
+    applyImageStats(res.stats)
+    const removed = Number(res.removed_count || 0)
+    const freed = formatBytes(res.freed_bytes)
+    ElMessage.success(
+      removed > 0
+        ? `已清理 ${removed} 个过期/超限文件，释放 ${freed}`
+        : '当前没有需要清理的过期或超限图片',
+    )
+  } finally {
+    cleaningImages.value = false
+  }
+}
+
+const handleClearImageCache = async () => {
+  try {
+    await ElMessageBox.confirm(
+      '确认清空服务器本地保存的全部图片缓存吗？清空后历史消息中已过期或原链接已失效的图片将无法继续预览。',
+      '清空图片缓存',
+      {
+        type: 'warning',
+        confirmButtonText: '确认清空',
+        cancelButtonText: '取消',
+      },
+    )
+  } catch {
+    return
+  }
+  clearingImages.value = true
+  try {
+    const res = await adminApi.clearImageCache()
+    applyImageStats(res.stats)
+    ElMessage.success(
+      `已清空 ${Number(res.removed_count || 0)} 条缓存，释放 ${formatBytes(res.freed_bytes)}`,
+    )
+  } finally {
+    clearingImages.value = false
+  }
+}
+
 const save = async () => {
+  if (!validateImageCacheConfig()) return
   saving.value = true
   try {
     await adminApi.updateRuntimeConfig({
@@ -799,6 +1138,124 @@ onMounted(loadData)
   line-height: 1.5;
 }
 
+.panel-header-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.panel-header-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.panel-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.image-status-pill {
+  margin-top: 0;
+  min-height: 24px;
+  font-size: 12px;
+}
+
+.image-stats-banner {
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 10px;
+  background: #f8fafc;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+
+.image-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.image-stat-cell {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.image-stat-cell span {
+  color: #64748b;
+  font-size: 12px;
+}
+
+.image-stat-cell strong {
+  color: #0f172a;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.image-stat-cell small {
+  color: #64748b;
+  font-size: 11px;
+}
+
+.image-usage-bar {
+  margin-top: 2px;
+}
+
+.image-dir-code {
+  display: block;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #ffffff;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: #334155;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.image-cache-controls {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.image-scope-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.scope-toggle-3 {
+  margin-top: 0;
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.scope-toggle-3 .scope-option {
+  min-width: 72px;
+  padding: 0 8px;
+}
+
+.image-cache-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0 12px;
+}
+
 .connection-panel :deep(.el-form-item__label) {
   color: #334155;
   font-size: 12px;
@@ -869,6 +1326,15 @@ onMounted(loadData)
   }
 
   .fallback-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .image-stats-grid,
+  .image-cache-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .image-cache-controls {
     grid-template-columns: 1fr;
   }
 }

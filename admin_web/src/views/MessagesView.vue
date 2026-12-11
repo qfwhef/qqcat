@@ -296,6 +296,9 @@
                 <span v-if="img.expired">
                   已超过 {{ img.retention_days || 3 }} 天保存期，本地缓存已删除
                 </span>
+                <span v-else-if="img.cache_disabled">
+                  当前未开启图片本地缓存，可在“AI 运行配置”中启用
+                </span>
                 <span v-else>图片暂不可用（未缓存或原链接已失效）</span>
               </div>
             </div>
@@ -313,10 +316,13 @@
                   type="primary"
                   size="small"
                 >
-                  3天内拉取
+                  {{ img.retention_days || 3 }}天内拉取
                 </el-tag>
                 <el-tag v-else-if="img.expired" type="info" size="small">
                   已过期
+                </el-tag>
+                <el-tag v-else-if="img.cache_disabled" type="info" size="small">
+                  未开启缓存
                 </el-tag>
                 <el-tag v-else type="warning" size="small">已失效</el-tag>
                 <el-tag
@@ -440,6 +446,7 @@ interface MessageImageItem {
   original_url: string;
   cached: boolean;
   expired: boolean;
+  cache_disabled?: boolean;
   can_preview: boolean;
   retention_days?: number;
   preview_url: string;

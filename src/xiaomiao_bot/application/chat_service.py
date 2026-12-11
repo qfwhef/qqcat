@@ -267,6 +267,9 @@ class ChatService:
         return getattr(event, "group_id", None) in {None, ""}
 
     def _schedule_received_image_caching(self, event: Event, msg: str) -> None:
+        session_type = "private" if self._is_private_event(event) else "group"
+        if not self.image_cache_store.should_cache_session(session_type):
+            return
         urls: list[str] = []
         for url in self.parser.extract_image_urls(event):
             if url not in urls:
@@ -276,7 +279,7 @@ class ChatService:
             if normalized and normalized not in urls:
                 urls.append(normalized)
         if urls:
-            self.image_cache_store.schedule_cache_urls(urls)
+            self.image_cache_store.schedule_cache_urls(urls, session_type=session_type)
 
     @staticmethod
     def _strip_leading_bot_mention(msg: str) -> str:

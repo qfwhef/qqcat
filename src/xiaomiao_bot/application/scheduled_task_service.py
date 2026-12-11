@@ -136,7 +136,16 @@ class ScheduledTaskService:
         self._schedule_system_jobs()
 
     def _schedule_system_jobs(self) -> None:
-        interval_seconds = max(300, int(settings.image_cache_cleanup_interval_seconds))
+        interval_seconds = max(
+            300,
+            int(
+                getattr(
+                    self.image_cache_store,
+                    "cleanup_interval_seconds",
+                    settings.image_cache_cleanup_interval_seconds,
+                )
+            ),
+        )
         self.scheduler.add_job(
             self._run_image_cache_cleanup,
             trigger=IntervalTrigger(seconds=interval_seconds, timezone=self.timezone),
@@ -144,6 +153,14 @@ class ScheduledTaskService:
             replace_existing=True,
             max_instances=1,
             coalesce=True,
+        )
+
+    def reschedule_image_cache_cleanup(self) -> None:
+        """按最新图片缓存清理间隔重新调度系统清理任务。"""
+        self._schedule_system_jobs()
+        logger.info(
+            "已更新图片缓存定时清理间隔: %s 秒",
+            max(300, int(self.image_cache_store.cleanup_interval_seconds)),
         )
 
     async def _run_image_cache_cleanup(self) -> None:

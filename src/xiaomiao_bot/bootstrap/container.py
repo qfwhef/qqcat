@@ -48,14 +48,30 @@ def _build_image_cache_store() -> ImageCacheStore:
     cache_dir = Path(settings.image_cache_dir)
     if not cache_dir.is_absolute():
         cache_dir = project_root / cache_dir
-    return ImageCacheStore(
+    store = ImageCacheStore(
         cache_dir=cache_dir,
+        enabled=settings.enable_image_cache,
+        scope=settings.image_cache_scope,
         ttl_seconds=settings.image_cache_ttl_seconds,
         max_bytes=settings.image_cache_max_bytes,
         model_max_bytes=settings.image_model_max_bytes,
         max_total_bytes=settings.image_cache_max_total_bytes,
+        cleanup_interval_seconds=settings.image_cache_cleanup_interval_seconds,
         timeout_seconds=settings.image_download_timeout_seconds,
     )
+    try:
+        snapshot = runtime_config_store.get_runtime_snapshot()
+        store.apply_runtime_config(
+            enabled=bool(snapshot.get("enable_image_cache", True)),
+            scope=str(snapshot.get("image_cache_scope") or "all"),
+            ttl_days=int(snapshot.get("image_cache_ttl_days") or 3),
+            max_mb=int(snapshot.get("image_cache_max_mb") or 10),
+            max_total_mb=int(snapshot.get("image_cache_max_total_mb") or 500),
+            cleanup_interval_minutes=int(snapshot.get("image_cache_cleanup_interval_minutes") or 60),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return store
 
 
 def get_container() -> AppContainer:

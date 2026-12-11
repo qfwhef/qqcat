@@ -113,6 +113,13 @@ class Settings:
     minecraft_notify_group: int = int(os.getenv("MINECRAFT_NOTIFY_GROUP", "0"))
 
     max_history: int = 100
+    enable_image_cache: bool = os.getenv("ENABLE_IMAGE_CACHE", "true").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+    image_cache_scope: str = os.getenv("IMAGE_CACHE_SCOPE", "all").strip().lower() or "all"
     image_cache_dir: str = os.getenv("IMAGE_CACHE_DIR", ".cache/qq_images")
     image_cache_ttl_seconds: int = int(os.getenv("IMAGE_CACHE_TTL_SECONDS", str(3 * 24 * 60 * 60)))
     image_cache_max_bytes: int = int(os.getenv("IMAGE_CACHE_MAX_BYTES", str(10 * 1024 * 1024)))

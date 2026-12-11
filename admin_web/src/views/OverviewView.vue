@@ -85,6 +85,13 @@
             <el-tag :type="runtimeConfig.summary_only_group ? 'info' : 'success'">
               摘要范围：{{ runtimeConfig.summary_only_group ? "仅群聊" : "群聊+私聊" }}
             </el-tag>
+            <el-tag :type="runtimeConfig.enable_image_cache ? 'success' : 'info'">
+              图片缓存：{{
+                runtimeConfig.enable_image_cache
+                  ? `开启（${runtimeConfig.image_cache_ttl_days ?? 3}天）`
+                  : "关闭"
+              }}
+            </el-tag>
           </div>
         </div>
       </el-card>
@@ -237,8 +244,8 @@ const formatList = (value: unknown) => (Array.isArray(value) ? value.join("、")
 const changeTypeTag = (changeType: string) => {
   const normalized = String(changeType || "").toLowerCase()
   if (normalized === "create") return "success"
-  if (normalized === "update") return "warning"
-  if (normalized === "delete") return "danger"
+  if (normalized === "update" || normalized === "cleanup") return "warning"
+  if (normalized === "delete" || normalized === "clear") return "danger"
   return "info"
 }
 

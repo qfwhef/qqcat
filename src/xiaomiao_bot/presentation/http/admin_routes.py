@@ -69,6 +69,12 @@ class RuntimeConfigPayload(BaseModel):
     summary_min_new_messages: int | None = Field(default=None, ge=1, le=500)
     minecraft_notify_groups: list[int] | None = None
     max_history: int | None = Field(default=None, ge=1, le=500)
+    enable_image_cache: bool | None = None
+    image_cache_scope: str | None = None
+    image_cache_ttl_days: int | None = Field(default=None, ge=1, le=365)
+    image_cache_max_mb: int | None = Field(default=None, ge=1, le=100)
+    image_cache_max_total_mb: int | None = Field(default=None, ge=50, le=10240)
+    image_cache_cleanup_interval_minutes: int | None = Field(default=None, ge=5, le=1440)
     log_level: str | None = None
 
 
@@ -415,8 +421,42 @@ async def update_runtime_config(
     x_admin_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
     admin = _get_current_admin(request, x_admin_token)
-    return get_container().admin_service.update_runtime_config(
-        _model_dump(payload, exclude_none=False),
+    try:
+        return get_container().admin_service.update_runtime_config(
+            _model_dump(payload, exclude_none=False),
+            changed_by=_changed_by(admin),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get("/image-cache/stats")
+async def get_image_cache_stats(
+    request: Request,
+    x_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _get_current_admin(request, x_admin_token)
+    return await get_container().admin_service.get_image_cache_stats()
+
+
+@router.post("/image-cache/cleanup")
+async def cleanup_image_cache(
+    request: Request,
+    x_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    admin = _get_current_admin(request, x_admin_token)
+    return await get_container().admin_service.cleanup_image_cache(
+        changed_by=_changed_by(admin),
+    )
+
+
+@router.post("/image-cache/clear")
+async def clear_image_cache(
+    request: Request,
+    x_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    admin = _get_current_admin(request, x_admin_token)
+    return await get_container().admin_service.clear_image_cache(
         changed_by=_changed_by(admin),
     )
 

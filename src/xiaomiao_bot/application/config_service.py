@@ -44,6 +44,14 @@ class ConfigService:
             "text_model_fallback": runtime_snapshot["text_model_fallback"],
             "vision_model_fallback": runtime_snapshot["vision_model_fallback"],
             "max_history": runtime_snapshot["max_history"],
+            "enable_image_cache": runtime_snapshot["enable_image_cache"],
+            "image_cache_scope": runtime_snapshot["image_cache_scope"],
+            "image_cache_ttl_days": runtime_snapshot["image_cache_ttl_days"],
+            "image_cache_max_mb": runtime_snapshot["image_cache_max_mb"],
+            "image_cache_max_total_mb": runtime_snapshot["image_cache_max_total_mb"],
+            "image_cache_cleanup_interval_minutes": runtime_snapshot[
+                "image_cache_cleanup_interval_minutes"
+            ],
             "log_level": runtime_snapshot["log_level"],
             "default_reply_rate": self.runtime_config_store.get_int(
                 CFG_DEFAULT_REPLY_RATE, settings.default_reply_rate

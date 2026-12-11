@@ -55,6 +55,15 @@ export const adminApi = {
   testRuntimeAi(payload: Record<string, unknown>) {
     return http.post('/runtime-config/test-ai', payload).then((res) => res.data)
   },
+  getImageCacheStats() {
+    return http.get('/image-cache/stats').then((res) => res.data)
+  },
+  cleanupImageCache() {
+    return http.post('/image-cache/cleanup').then((res) => res.data)
+  },
+  clearImageCache() {
+    return http.post('/image-cache/clear').then((res) => res.data)
+  },
   getPrompts() {
     return http.get('/prompts').then((res) => res.data)
   },

@@ -176,12 +176,42 @@ class AdminService:
         before = self.get_runtime_config()
         runtime_payload = dict(payload)
         minecraft_notify_groups = runtime_payload.pop("minecraft_notify_groups", None)
+        for key in (
+            "enable_image_cache",
+            "image_cache_scope",
+            "image_cache_ttl_days",
+            "image_cache_max_mb",
+            "image_cache_max_total_mb",
+            "image_cache_cleanup_interval_minutes",
+        ):
+            if key in runtime_payload and runtime_payload[key] is None:
+                runtime_payload.pop(key, None)
+        if "image_cache_scope" in runtime_payload:
+            scope = str(runtime_payload.get("image_cache_scope") or "").strip().lower()
+            if scope not in {"all", "group", "private"}:
+                raise ValueError("image_cache_scope 仅支持 all / group / private")
+            runtime_payload["image_cache_scope"] = scope
+
+        merged_max_mb = int(
+            runtime_payload.get("image_cache_max_mb")
+            if runtime_payload.get("image_cache_max_mb") is not None
+            else before.get("image_cache_max_mb", 10)
+        )
+        merged_max_total_mb = int(
+            runtime_payload.get("image_cache_max_total_mb")
+            if runtime_payload.get("image_cache_max_total_mb") is not None
+            else before.get("image_cache_max_total_mb", 500)
+        )
+        if merged_max_total_mb < merged_max_mb:
+            raise ValueError("图片缓存总容量上限不能小于单张图片上限")
+
         self.runtime_config_store.update_runtime_settings(runtime_payload)
         if minecraft_notify_groups is not None:
             self.minecraft_service.update_runtime_config(
                 minecraft_notify_groups=[int(item) for item in minecraft_notify_groups],
             )
         after = self.get_runtime_config()
+        self._apply_image_cache_runtime_config(after)
         self._log_config_change(
             config_domain="ai_runtime",
             scope_ref="global:default",
@@ -191,6 +221,57 @@ class AdminService:
             changed_by=changed_by,
         )
         return after
+
+    def _apply_image_cache_runtime_config(self, runtime_snapshot: dict[str, Any]) -> None:
+        self.image_cache_store.apply_runtime_config(
+            enabled=bool(runtime_snapshot.get("enable_image_cache", True)),
+            scope=str(runtime_snapshot.get("image_cache_scope") or "all"),
+            ttl_days=int(runtime_snapshot.get("image_cache_ttl_days") or 3),
+            max_mb=int(runtime_snapshot.get("image_cache_max_mb") or 10),
+            max_total_mb=int(runtime_snapshot.get("image_cache_max_total_mb") or 500),
+            cleanup_interval_minutes=int(
+                runtime_snapshot.get("image_cache_cleanup_interval_minutes") or 60
+            ),
+        )
+        self.scheduled_task_service.reschedule_image_cache_cleanup()
+
+    async def get_image_cache_stats(self) -> dict[str, Any]:
+        return await self.image_cache_store.get_stats_async()
+
+    async def cleanup_image_cache(self, *, changed_by: str) -> dict[str, Any]:
+        cleanup_result = await self.image_cache_store.cleanup_expired_async(force=True)
+        stats = await self.image_cache_store.get_stats_async()
+        result = {
+            **cleanup_result,
+            "stats": stats,
+        }
+        self._log_config_change(
+            config_domain="image_cache",
+            scope_ref="global:default",
+            change_type="cleanup",
+            before_json=None,
+            after_json=result,
+            changed_by=changed_by,
+        )
+        return result
+
+    async def clear_image_cache(self, *, changed_by: str) -> dict[str, Any]:
+        before_stats = await self.image_cache_store.get_stats_async()
+        clear_result = await self.image_cache_store.clear_all_async()
+        after_stats = await self.image_cache_store.get_stats_async()
+        result = {
+            **clear_result,
+            "stats": after_stats,
+        }
+        self._log_config_change(
+            config_domain="image_cache",
+            scope_ref="global:default",
+            change_type="clear",
+            before_json=before_stats,
+            after_json=result,
+            changed_by=changed_by,
+        )
+        return result
 
     async def test_ai_connection(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = payload or {}
@@ -395,6 +476,8 @@ class AdminService:
                 "image_model": runtime.get("image_model"),
                 "enable_tools": bool(runtime.get("enable_tools")),
                 "enable_summary_memory": bool(runtime.get("enable_summary_memory")),
+                "enable_image_cache": bool(runtime.get("enable_image_cache", True)),
+                "image_cache_ttl_days": int(runtime.get("image_cache_ttl_days") or 3),
             },
             "metrics": {
                 "ai_failures_10m": failed_10m,
@@ -1399,6 +1482,8 @@ class AdminService:
         if target.get("expired"):
             retention_days = int(target.get("retention_days") or 3)
             raise FileNotFoundError(f"图片已超过 {retention_days} 天保存期并已清理")
+        if not self.image_cache_store.should_cache_session(session_type):
+            raise FileNotFoundError("当前会话未开启图片本地缓存，无法落盘拉取")
 
         downloaded = await self.image_cache_store.cache_url(original_url)
         if downloaded is None:
@@ -1495,6 +1580,7 @@ class AdminService:
 
         is_expired_by_age = self._is_message_image_expired(row.get("created_at"))
         ttl_days = max(1, round(self.image_cache_store.ttl_seconds / 86400))
+        cache_enabled_for_session = self.image_cache_store.should_cache_session(session_type)
 
         result: list[dict[str, Any]] = []
         for idx, entry in enumerate(ordered_entries):
@@ -1502,7 +1588,8 @@ class AdminService:
             cached_rec = self.image_cache_store.get_cached_record(url)
             cached = cached_rec is not None
             expired = (not cached) and is_expired_by_age
-            can_preview = cached or (not expired)
+            cache_disabled = (not cached) and (not expired) and (not cache_enabled_for_session)
+            can_preview = cached or ((not expired) and cache_enabled_for_session)
             saved_at_text = (
                 datetime.fromtimestamp(float(cached_rec["saved_at"])).strftime("%Y-%m-%d %H:%M:%S")
                 if cached_rec
@@ -1518,6 +1605,7 @@ class AdminService:
                     "original_url": url,
                     "cached": cached,
                     "expired": expired,
+                    "cache_disabled": cache_disabled,
                     "can_preview": can_preview,
                     "retention_days": ttl_days,
                     "preview_url": (

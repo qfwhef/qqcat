@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -23,6 +24,7 @@ logger = get_logger("ImageCacheStore")
 
 _KEY_HEX_CHARS = frozenset("0123456789abcdef")
 _STALE_TMP_SECONDS = 600
+_VALID_SCOPES = frozenset({"all", "group", "private"})
 
 
 class ImageCacheStore:
@@ -32,19 +34,26 @@ class ImageCacheStore:
         self,
         *,
         cache_dir: str | Path,
+        enabled: bool = True,
+        scope: str = "all",
         ttl_seconds: int = 3 * 24 * 60 * 60,
         max_bytes: int = 10 * 1024 * 1024,
         model_max_bytes: int = 2 * 1024 * 1024,
         max_total_bytes: int = 500 * 1024 * 1024,
+        cleanup_interval_seconds: int = 3600,
         timeout_seconds: int = 12,
         max_concurrency: int = 4,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.enabled = bool(enabled)
+        self.scope = self._normalize_scope(scope)
         self.ttl_seconds = max(60, int(ttl_seconds))
         self.max_bytes = max(64 * 1024, int(max_bytes))
-        self.model_max_bytes = max(64 * 1024, min(int(model_max_bytes), self.max_bytes))
+        self._default_model_max_bytes = max(64 * 1024, int(model_max_bytes))
+        self.model_max_bytes = max(64 * 1024, min(self._default_model_max_bytes, self.max_bytes))
         self.max_total_bytes = max(self.max_bytes, int(max_total_bytes))
+        self.cleanup_interval_seconds = max(300, int(cleanup_interval_seconds))
         self.timeout_seconds = max(3, int(timeout_seconds))
         self._max_concurrency = max(1, int(max_concurrency))
 
@@ -57,6 +66,52 @@ class ImageCacheStore:
         self._download_semaphore: asyncio.Semaphore | None = None
         self._inflight_tasks: dict[str, asyncio.Task[dict[str, Any] | None]] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
+
+    @staticmethod
+    def _normalize_scope(scope: str | None) -> str:
+        normalized = str(scope or "all").strip().lower()
+        return normalized if normalized in _VALID_SCOPES else "all"
+
+    def apply_runtime_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        scope: str | None = None,
+        ttl_days: int | None = None,
+        max_mb: int | None = None,
+        max_total_mb: int | None = None,
+        cleanup_interval_minutes: int | None = None,
+    ) -> None:
+        """热更新图片缓存策略参数，立即对后续下载、预览及清理生效。"""
+        if enabled is not None:
+            self.enabled = bool(enabled)
+        if scope is not None:
+            self.scope = self._normalize_scope(scope)
+        if ttl_days is not None:
+            self.ttl_seconds = max(1, min(365, int(ttl_days))) * 86400
+        if max_mb is not None:
+            self.max_bytes = max(1, min(100, int(max_mb))) * 1024 * 1024
+            self.model_max_bytes = max(
+                64 * 1024,
+                min(self._default_model_max_bytes, self.max_bytes),
+            )
+            if self.max_total_bytes < self.max_bytes:
+                self.max_total_bytes = self.max_bytes
+        if max_total_mb is not None:
+            target_total = max(50, min(10240, int(max_total_mb))) * 1024 * 1024
+            self.max_total_bytes = max(self.max_bytes, target_total)
+        if cleanup_interval_minutes is not None:
+            self.cleanup_interval_seconds = max(5, min(1440, int(cleanup_interval_minutes))) * 60
+
+    def should_cache_session(self, session_type: str | None = None) -> bool:
+        """判断当前会话类型是否开启了图片自动落盘缓存。"""
+        if not self.enabled:
+            return False
+        if self.scope == "all":
+            return True
+        if session_type in {"group", "private"}:
+            return session_type == self.scope
+        return True
 
     @staticmethod
     def normalize_url(url: str) -> str:
@@ -119,8 +174,15 @@ class ImageCacheStore:
             "size_bytes": size_bytes,
         }
 
-    def schedule_cache_urls(self, urls: Iterable[str]) -> list[asyncio.Task[Any]]:
+    def schedule_cache_urls(
+        self,
+        urls: Iterable[str],
+        *,
+        session_type: str | None = None,
+    ) -> list[asyncio.Task[Any]]:
         """在后台异步下载并落盘保存指定图片 URL 列表，不阻塞主链路。"""
+        if not self.should_cache_session(session_type):
+            return []
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -179,6 +241,11 @@ class ImageCacheStore:
         if not normalized:
             return None
         try:
+            existing = self.get_cached_record(normalized)
+            if existing is not None:
+                return await asyncio.to_thread(self._read_record_as_data_url, existing, normalized)
+            if not self.enabled:
+                return await asyncio.to_thread(self._download_for_model_in_memory, normalized)
             record = await self.cache_url(normalized)
             if not record:
                 return None
@@ -235,6 +302,132 @@ class ImageCacheStore:
     async def cleanup_expired_async(self, *, force: bool = True) -> dict[str, int]:
         """异步执行过期与超容量图片清理。"""
         return await asyncio.to_thread(self.cleanup_expired, force=force)
+
+    async def get_stats_async(self) -> dict[str, Any]:
+        """异步获取图片缓存占用与策略统计。"""
+        return await asyncio.to_thread(self.get_stats)
+
+    def get_stats(self) -> dict[str, Any]:
+        """扫描缓存目录，返回图片数量、占用空间、过期数量与当前生效策略。"""
+        now = time.time()
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+        valid_count = 0
+        valid_bytes = 0
+        expired_count = 0
+        expired_bytes = 0
+        orphan_count = 0
+        orphan_bytes = 0
+        referenced_names: set[str] = set()
+
+        for meta_path in list(self.cache_dir.glob("*.json")):
+            referenced_names.add(meta_path.name)
+            meta = self._load_meta(meta_path)
+            if not meta:
+                orphan_count += 1
+                continue
+            file_name = str(meta.get("file_name") or "").strip()
+            safe_name = Path(file_name).name if file_name else ""
+            data_path = (self.cache_dir / safe_name) if safe_name else None
+            if data_path is None or not data_path.is_file():
+                orphan_count += 1
+                continue
+            referenced_names.add(data_path.name)
+            size_bytes = self._safe_file_size(data_path)
+            saved_at = float(meta.get("saved_at") or 0)
+            if now - saved_at > self.ttl_seconds:
+                expired_count += 1
+                expired_bytes += size_bytes
+            else:
+                valid_count += 1
+                valid_bytes += size_bytes
+
+        for entry in list(self.cache_dir.iterdir()):
+            if not entry.is_file() or entry.name in referenced_names:
+                continue
+            orphan_count += 1
+            orphan_bytes += self._safe_file_size(entry)
+
+        total_bytes = valid_bytes + expired_bytes + orphan_bytes
+        usage_percent = (
+            round(min(100.0, (total_bytes / self.max_total_bytes) * 100.0), 1)
+            if self.max_total_bytes > 0
+            else 0.0
+        )
+        last_cleanup_at = (
+            datetime.fromtimestamp(self._last_cleanup_at).strftime("%Y-%m-%d %H:%M:%S")
+            if self._last_cleanup_at > 0
+            else None
+        )
+        return {
+            "cache_dir": str(self.cache_dir),
+            "enabled": bool(self.enabled),
+            "scope": self.scope,
+            "ttl_days": max(1, round(self.ttl_seconds / 86400)),
+            "max_mb": max(1, round(self.max_bytes / (1024 * 1024))),
+            "max_total_mb": max(1, round(self.max_total_bytes / (1024 * 1024))),
+            "cleanup_interval_minutes": max(1, round(self.cleanup_interval_seconds / 60)),
+            "file_count": valid_count,
+            "expired_count": expired_count,
+            "orphan_count": orphan_count,
+            "valid_bytes": valid_bytes,
+            "total_bytes": total_bytes,
+            "max_total_bytes": self.max_total_bytes,
+            "usage_percent": usage_percent,
+            "last_cleanup_at": last_cleanup_at,
+        }
+
+    async def clear_all_async(self) -> dict[str, int]:
+        """异步清空全部本地图片缓存。"""
+        return await asyncio.to_thread(self.clear_all)
+
+    def clear_all(self) -> dict[str, int]:
+        """清空缓存目录中的全部图片与元数据文件。"""
+        with self._cleanup_lock:
+            self._last_cleanup_at = time.time()
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            removed_count = 0
+            freed_bytes = 0
+            referenced_names: set[str] = set()
+
+            for meta_path in list(self.cache_dir.glob("*.json")):
+                referenced_names.add(meta_path.name)
+                try:
+                    meta = self._load_meta(meta_path)
+                    file_name = str(meta.get("file_name") or "").strip() if meta else ""
+                    safe_name = Path(file_name).name if file_name else ""
+                    data_path = (self.cache_dir / safe_name) if safe_name else None
+                    if data_path is not None and data_path.is_file() and not data_path.is_symlink():
+                        referenced_names.add(data_path.name)
+                        freed_bytes += self._safe_file_size(data_path)
+                        data_path.unlink(missing_ok=True)
+                    if not meta_path.is_symlink():
+                        meta_path.unlink(missing_ok=True)
+                    removed_count += 1
+                except OSError:
+                    continue
+
+            for entry in list(self.cache_dir.iterdir()):
+                if entry.name in referenced_names or entry.is_symlink() or not entry.is_file():
+                    continue
+                try:
+                    freed_bytes += self._safe_file_size(entry)
+                    entry.unlink(missing_ok=True)
+                    removed_count += 1
+                except OSError:
+                    continue
+
+            logger.info(
+                "已清空全部图片缓存: removed=%s freed=%.2fMB",
+                removed_count,
+                freed_bytes / (1024 * 1024),
+            )
+            return {
+                "removed_count": removed_count,
+                "freed_bytes": freed_bytes,
+                "remaining_count": 0,
+                "remaining_bytes": 0,
+            }
 
     def cleanup_expired(self, *, force: bool = False) -> dict[str, int]:
         """清理超过 TTL 的图片、孤儿文件，并在超出总容量上限时淘汰最旧缓存。"""
@@ -386,7 +579,14 @@ class ImageCacheStore:
                 self._key_locks[cache_key] = lock
             return lock
 
-    def _download_image(self, url: str) -> tuple[bytes, str]:
+    def _download_for_model_in_memory(self, url: str) -> str | None:
+        if not self.is_http_url(url):
+            return None
+        payload, mime_type = self._download_image(url, max_bytes=self.model_max_bytes)
+        return self._to_data_url(payload, mime_type)
+
+    def _download_image(self, url: str, *, max_bytes: int | None = None) -> tuple[bytes, str]:
+        limit_bytes = max(64 * 1024, int(max_bytes if max_bytes is not None else self.max_bytes))
         request = Request(
             url=url,
             headers={
@@ -396,9 +596,9 @@ class ImageCacheStore:
             method="GET",
         )
         with urlopen(request, timeout=self.timeout_seconds) as response:
-            payload = response.read(self.max_bytes + 1)
-            if len(payload) > self.max_bytes:
-                raise ValueError(f"图片过大，超过限制 {self.max_bytes} bytes")
+            payload = response.read(limit_bytes + 1)
+            if len(payload) > limit_bytes:
+                raise ValueError(f"图片过大，超过限制 {limit_bytes} bytes")
             if not payload:
                 raise ValueError("下载内容为空")
             content_type = str(response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
