@@ -540,13 +540,9 @@ class SessionStore:
             total += int(row["total"] or 0) if row else 0
         return total
 
-    def list_messages_for_admin(
-        self,
+    @staticmethod
+    def _build_admin_message_filters(
         *,
-        session_type: str,
-        session_id: int,
-        page: int,
-        page_size: int,
         sender_user_id: int | None = None,
         role: str = "",
         keyword: str = "",
@@ -555,12 +551,7 @@ class SessionStore:
         is_reply: bool | None = None,
         is_tool: bool | None = None,
         is_deleted: bool | None = None,
-    ) -> dict[str, Any]:
-        table_name = self.get_message_table_name(session_type, session_id)
-        safe_page = max(1, page)
-        safe_page_size = max(1, min(page_size, 200))
-        if not table_name:
-            return {"items": [], "page": safe_page, "page_size": safe_page_size, "total": 0}
+    ) -> tuple[str, list[Any]]:
         filters: list[str] = []
         params: list[Any] = []
         if sender_user_id is not None:
@@ -592,8 +583,11 @@ class SessionStore:
             filters.append("is_deleted=%s")
             params.append(1 if is_deleted else 0)
         where_sql = f" WHERE {' AND '.join(filters)}" if filters else ""
-        registry = self._registry_row(SessionScope(session_type=session_type, session_id=int(session_id))) or {}
-        columns = (
+        return where_sql, params
+
+    @staticmethod
+    def _admin_message_columns(session_type: str) -> str:
+        return (
             "id, platform_message_id, role, message_type, content_text, raw_message_json, "
             "sender_user_id, sender_nickname, "
             + ("sender_card, group_name, is_at_bot, " if session_type == "group" else "peer_nickname, ")
@@ -601,6 +595,62 @@ class SessionStore:
             "quoted_sender_nickname, quoted_text, tool_name, tool_args_json, model_name, created_at, "
             "is_deleted, deleted_at"
         )
+
+    def _hydrate_admin_message_rows(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        session_type: str,
+        session_id: int,
+        display_name: str | None,
+    ) -> list[dict[str, Any]]:
+        for item in rows:
+            if item.get("tool_args_json") is not None:
+                item["tool_args_json"] = self._load_json_like(item["tool_args_json"], {})
+            item["is_deleted"] = bool(item.get("is_deleted"))
+            if item.get("deleted_at"):
+                item["deleted_at"] = str(item["deleted_at"])
+            if session_type == "group":
+                item["group_id"] = int(session_id)
+                item["group_name"] = item.get("group_name") or display_name
+            else:
+                item["peer_user_id"] = int(session_id)
+                item["peer_nickname"] = item.get("peer_nickname") or display_name
+        return rows
+
+    def list_messages_for_admin(
+        self,
+        *,
+        session_type: str,
+        session_id: int,
+        page: int,
+        page_size: int,
+        sender_user_id: int | None = None,
+        role: str = "",
+        keyword: str = "",
+        start_at: str = "",
+        end_at: str = "",
+        is_reply: bool | None = None,
+        is_tool: bool | None = None,
+        is_deleted: bool | None = None,
+    ) -> dict[str, Any]:
+        table_name = self.get_message_table_name(session_type, session_id)
+        safe_page = max(1, page)
+        safe_page_size = max(1, min(page_size, 200))
+        if not table_name:
+            return {"items": [], "page": safe_page, "page_size": safe_page_size, "total": 0}
+        where_sql, params = self._build_admin_message_filters(
+            sender_user_id=sender_user_id,
+            role=role,
+            keyword=keyword,
+            start_at=start_at,
+            end_at=end_at,
+            is_reply=is_reply,
+            is_tool=is_tool,
+            is_deleted=is_deleted,
+        )
+        registry = self._registry_row(SessionScope(session_type=session_type, session_id=int(session_id))) or {}
+        columns = self._admin_message_columns(session_type)
         count_row = database.fetch_one(
             f"SELECT COUNT(*) AS total FROM {self._quoted_table_name(table_name)}{where_sql}",
             tuple(params),
@@ -615,23 +665,96 @@ class SessionStore:
             """,
             tuple([*params, safe_page_size, (safe_page - 1) * safe_page_size]),
         )
-        for item in rows:
-            if item.get("tool_args_json") is not None:
-                item["tool_args_json"] = self._load_json_like(item["tool_args_json"], {})
-            item["is_deleted"] = bool(item.get("is_deleted"))
-            if item.get("deleted_at"):
-                item["deleted_at"] = str(item["deleted_at"])
-            if session_type == "group":
-                item["group_id"] = int(session_id)
-                item["group_name"] = item.get("group_name") or registry.get("display_name")
-            else:
-                item["peer_user_id"] = int(session_id)
-                item["peer_nickname"] = item.get("peer_nickname") or registry.get("display_name")
+        self._hydrate_admin_message_rows(
+            rows,
+            session_type=session_type,
+            session_id=session_id,
+            display_name=registry.get("display_name"),
+        )
         return {
             "items": rows,
             "page": safe_page,
             "page_size": safe_page_size,
             "total": int(count_row["total"] or 0) if count_row else 0,
+        }
+
+    def export_messages_for_admin(
+        self,
+        *,
+        session_type: str,
+        session_id: int,
+        sender_user_id: int | None = None,
+        role: str = "",
+        keyword: str = "",
+        start_at: str = "",
+        end_at: str = "",
+        is_reply: bool | None = None,
+        is_tool: bool | None = None,
+        is_deleted: bool | None = None,
+        order: str = "asc",
+        max_rows: int = 50000,
+    ) -> dict[str, Any]:
+        scope = SessionScope(session_type=session_type, session_id=int(session_id))
+        registry = self._registry_row(scope) or {}
+        fallback_name = f"群聊 {session_id}" if session_type == "group" else f"QQ {session_id}"
+        session_name = str(registry.get("display_name") or "").strip() or fallback_name
+        table_name = self.get_message_table_name(session_type, session_id)
+        if not table_name:
+            return {
+                "items": [],
+                "total": 0,
+                "exported": 0,
+                "truncated": False,
+                "session_name": session_name,
+            }
+        safe_limit = max(1, min(int(max_rows), 100000))
+        direction = "DESC" if str(order).strip().lower() == "desc" else "ASC"
+        where_sql, params = self._build_admin_message_filters(
+            sender_user_id=sender_user_id,
+            role=role,
+            keyword=keyword,
+            start_at=start_at,
+            end_at=end_at,
+            is_reply=is_reply,
+            is_tool=is_tool,
+            is_deleted=is_deleted,
+        )
+        columns = self._admin_message_columns(session_type)
+        count_row = database.fetch_one(
+            f"SELECT COUNT(*) AS total FROM {self._quoted_table_name(table_name)}{where_sql}",
+            tuple(params),
+        )
+        total = int(count_row["total"] or 0) if count_row else 0
+        if total == 0:
+            return {
+                "items": [],
+                "total": 0,
+                "exported": 0,
+                "truncated": False,
+                "session_name": session_name,
+            }
+        rows = database.fetch_all(
+            f"""
+            SELECT {columns}
+            FROM {self._quoted_table_name(table_name)}
+            {where_sql}
+            ORDER BY created_at {direction}, id {direction}
+            LIMIT %s
+            """,
+            tuple([*params, safe_limit]),
+        )
+        self._hydrate_admin_message_rows(
+            rows,
+            session_type=session_type,
+            session_id=session_id,
+            display_name=session_name,
+        )
+        return {
+            "items": rows,
+            "total": total,
+            "exported": len(rows),
+            "truncated": total > len(rows),
+            "session_name": session_name,
         }
 
     def get_message_for_admin(

@@ -9,6 +9,7 @@ from ..adapters.onebot import MessageParser
 from ..application.admin_auth_service import AdminAuthService
 from ..application.admin_service import AdminService
 from ..application.ai_service import AIService
+from ..application.chat_export_service import ChatExportService
 from ..application.chat_service import ChatService
 from ..application.command_service import CommandService
 from ..application.config_service import ConfigService
@@ -31,6 +32,7 @@ class AppContainer:
     secret_service: SecretService
     tools: ToolRegistry
     command_service: CommandService
+    chat_export_service: ChatExportService
     ai_service: AIService
     chat_service: ChatService
     config_service: ConfigService
@@ -88,6 +90,7 @@ def get_container() -> AppContainer:
         session_store=session_store,
         default_reply_rate=settings.default_reply_rate,
     )
+    chat_export_service = ChatExportService(session_store=session_store)
     ai_service = AIService(
         session_store=session_store,
         runtime_config_store=runtime_config_store,
@@ -102,6 +105,8 @@ def get_container() -> AppContainer:
         command_service=command_service,
         ai_service=ai_service,
         image_cache_store=image_cache_store,
+        chat_export_service=chat_export_service,
+        admin_auth_service=admin_auth_service,
     )
     config_service = ConfigService(runtime_config_store=runtime_config_store)
     minecraft_service = MinecraftService(secret_service)
@@ -117,6 +122,7 @@ def get_container() -> AppContainer:
         scheduled_task_service=scheduled_task_service,
         tools=tools,
         image_cache_store=image_cache_store,
+        chat_export_service=chat_export_service,
     )
 
     _container = AppContainer(
@@ -127,6 +133,7 @@ def get_container() -> AppContainer:
         secret_service=secret_service,
         tools=tools,
         command_service=command_service,
+        chat_export_service=chat_export_service,
         ai_service=ai_service,
         chat_service=chat_service,
         config_service=config_service,

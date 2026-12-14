@@ -7,17 +7,31 @@ const http = axios.create({
   timeout: 15000,
 })
 
+const formatDetail = (detail: unknown, fallback: string) => {
+  if (Array.isArray(detail)) {
+    return detail
+      .map((item) => item?.msg || item?.message || JSON.stringify(item))
+      .join('；')
+  }
+  return detail ? String(detail) : fallback
+}
+
 http.interceptors.response.use(
   (response) => response,
-  (error) => {
-    const detail = error?.response?.data?.detail
-    const message = Array.isArray(detail)
-      ? detail
-          .map((item) => item?.msg || item?.message || JSON.stringify(item))
-          .join('；')
-      : detail || error?.message || '请求失败'
+  async (error) => {
+    let detail = error?.response?.data?.detail
+    if (!detail && error?.response?.data instanceof Blob) {
+      try {
+        const text = await error.response.data.text()
+        const parsed = JSON.parse(text)
+        detail = parsed?.detail || text
+      } catch {
+        // ignore parse failure
+      }
+    }
+    const message = formatDetail(detail, error?.message || '请求失败')
     if (error?.response?.status !== 401) {
-      ElMessage.error(String(message))
+      ElMessage.error(message)
     }
     return Promise.reject(error)
   },

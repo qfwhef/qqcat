@@ -19,6 +19,14 @@
           </div>
           <div style="display: flex; gap: 10px">
             <el-button
+              type="primary"
+              plain
+              :disabled="!selectedSession"
+              @click="openExportDialog"
+            >
+              导出记录
+            </el-button>
+            <el-button
               type="danger"
               plain
               :disabled="!selectedSession"
@@ -408,6 +416,14 @@
         >
       </template>
     </el-dialog>
+
+    <ExportMessagesDialog
+      v-model="exportVisible"
+      :session-type="activeTab"
+      :session-id="filters.session_id"
+      :session-name="selectedSession?.display_name"
+      :initial-filters="exportInitialFilters"
+    />
   </div>
 </template>
 
@@ -425,6 +441,7 @@ import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 
 import { adminApi } from "../api/admin";
+import ExportMessagesDialog from "../components/ExportMessagesDialog.vue";
 
 const route = useRoute();
 const router = useRouter();
@@ -433,6 +450,7 @@ const loading = ref(false);
 const saving = ref(false);
 const detailVisible = ref(false);
 const editVisible = ref(false);
+const exportVisible = ref(false);
 const currentRow = ref<any>(null);
 const editingRow = ref<any>(null);
 const failedImageIndexes = ref<Record<number, boolean>>({});
@@ -674,6 +692,22 @@ const clearSelectedSession = async () => {
     activeTab.value === "group" ? "/messages/group" : "/messages/private",
   );
 };
+
+const openExportDialog = () => {
+  if (!filters.session_id) return;
+  exportVisible.value = true;
+};
+
+const exportInitialFilters = computed(() => ({
+  start_at: filters.start_at,
+  end_at: filters.end_at,
+  sender_user_id: filters.sender_user_id,
+  role: filters.role,
+  keyword: filters.keyword,
+  is_reply: filters.is_reply,
+  is_tool: filters.is_tool,
+  is_deleted: filters.is_deleted,
+}));
 
 const openDetail = async (row: any) => {
   failedImageIndexes.value = {};

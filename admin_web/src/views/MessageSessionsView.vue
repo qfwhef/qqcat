@@ -26,13 +26,23 @@
         <el-table-column prop="last_message_id" label="最后消息ID" min-width="120" />
         <el-table-column prop="last_message_at" label="最后消息时间" min-width="160" />
         <el-table-column prop="updated_at" label="更新时间" min-width="160" />
-        <el-table-column label="操作" width="140" fixed="right">
+        <el-table-column label="操作" width="160" fixed="right">
           <template #default="{ row }">
-            <el-button link type="danger" @click="handleDelete(row)">删除</el-button>
+            <div style="display: flex; gap: 10px">
+              <el-button link type="primary" @click="openExport(row)">导出</el-button>
+              <el-button link type="danger" @click="handleDelete(row)">删除</el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
     </el-card>
+
+    <ExportMessagesDialog
+      v-model="exportVisible"
+      :session-type="activeTab"
+      :session-id="exportTarget?.session_id"
+      :session-name="exportTarget?.display_name"
+    />
   </div>
 </template>
 
@@ -41,11 +51,22 @@ import { onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import { adminApi } from '../api/admin'
+import ExportMessagesDialog from '../components/ExportMessagesDialog.vue'
 
 const activeTab = ref<'group' | 'private'>('group')
 const loading = ref(false)
 const keyword = ref('')
 const rows = ref<any[]>([])
+const exportVisible = ref(false)
+const exportTarget = ref<{ session_id: number; display_name: string } | null>(null)
+
+const openExport = (row: any) => {
+  exportTarget.value = {
+    session_id: Number(row.session_id),
+    display_name: String(row.display_name || row.session_id),
+  }
+  exportVisible.value = true
+}
 
 const emitSessionsUpdated = () => {
   window.dispatchEvent(new CustomEvent('message-sessions-updated'))

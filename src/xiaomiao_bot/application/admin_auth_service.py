@@ -136,6 +136,18 @@ class AdminAuthService:
         )
         return self._get_admin_user(user_id) or row
 
+    def is_admin_user(self, user_id: int) -> bool:
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return False
+        if uid <= 0:
+            return False
+        if uid == int(settings.admin_uid or 0):
+            return True
+        row = self._get_admin_user(uid)
+        return bool(row and bool(row.get("is_active")))
+
     def _get_admin_user(self, user_id: int) -> dict[str, Any] | None:
         return database.fetch_one(
             """

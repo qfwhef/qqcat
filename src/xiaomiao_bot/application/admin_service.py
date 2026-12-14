@@ -14,6 +14,7 @@ from nonebot import get_bots
 from openai import AsyncOpenAI
 
 from ..application.admin_auth_service import AdminAuthService
+from ..application.chat_export_service import ChatExportService, ExportedChatFile
 from ..application.minecraft_service import MinecraftService
 from ..application.prompt_defaults import (
     DEFAULT_PROMPT_BASE,
@@ -108,6 +109,7 @@ class AdminService:
         scheduled_task_service: ScheduledTaskService,
         tools: ToolRegistry,
         image_cache_store: ImageCacheStore | None = None,
+        chat_export_service: ChatExportService | None = None,
     ) -> None:
         self.runtime_config_store = runtime_config_store
         self.secret_service = secret_service
@@ -116,6 +118,7 @@ class AdminService:
         self.scheduled_task_service = scheduled_task_service
         self.tools = tools
         self.image_cache_store = image_cache_store or scheduled_task_service.image_cache_store
+        self.chat_export_service = chat_export_service or ChatExportService(session_store)
 
     def get_overview(self) -> dict[str, Any]:
         since = datetime.now() - timedelta(hours=24)
@@ -1390,6 +1393,37 @@ class AdminService:
             is_reply=is_reply,
             is_tool=is_tool,
             is_deleted=is_deleted,
+        )
+
+    def export_messages(
+        self,
+        *,
+        session_type: str,
+        session_id: int,
+        export_format: str = "md",
+        start_at: str = "",
+        end_at: str = "",
+        sender_user_id: int | None = None,
+        role: str = "",
+        keyword: str = "",
+        is_reply: bool | None = None,
+        is_tool: bool | None = None,
+        is_deleted: bool | None = False,
+        order: str = "asc",
+    ) -> ExportedChatFile:
+        return self.chat_export_service.export_messages(
+            session_type=session_type,
+            session_id=session_id,
+            export_format=export_format,
+            start_at=start_at,
+            end_at=end_at,
+            sender_user_id=sender_user_id,
+            role=role,
+            keyword=keyword,
+            is_reply=is_reply,
+            is_tool=is_tool,
+            is_deleted=is_deleted,
+            order=order,
         )
 
     def list_message_sessions(

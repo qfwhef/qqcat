@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from ...application.chat_export_service import ExportedChatFile
 from ...application.prompt_defaults import (
     DEFAULT_PROMPT_BASE,
     DEFAULT_PROMPT_LOGIC_AT_ME,
@@ -17,6 +19,7 @@ from ...application.prompt_defaults import (
     DEFAULT_PROMPT_SUMMARY_SYSTEM,
 )
 from ...bootstrap.container import get_container
+from ...core.async_blocking import run_blocking
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -1032,6 +1035,65 @@ async def list_group_messages(
     )
 
 
+def _build_export_response(exported: ExportedChatFile) -> Response:
+    encoded_name = quote(exported.filename, safe="")
+    headers = {
+        "Content-Disposition": (
+            f'attachment; filename="{exported.ascii_filename}"; '
+            f"filename*=UTF-8''{encoded_name}"
+        ),
+        "Cache-Control": "no-store",
+        "X-Export-Count": str(exported.exported_count),
+        "X-Export-Total": str(exported.total_matched),
+        "X-Export-Truncated": "1" if exported.truncated else "0",
+    }
+    return Response(
+        content=exported.content_bytes,
+        media_type=exported.media_type,
+        headers=headers,
+    )
+
+
+@router.get("/messages/group/{session_id}/export")
+async def export_group_messages(
+    session_id: int,
+    request: Request,
+    x_admin_token: str | None = Header(default=None),
+    export_format: str = Query(default="md", alias="format"),
+    start_at: str = Query(default=""),
+    end_at: str = Query(default=""),
+    order: str = Query(default="asc"),
+    sender_user_id: int | None = Query(default=None),
+    role: str = Query(default=""),
+    keyword: str = Query(default=""),
+    is_reply: bool | None = Query(default=None),
+    is_tool: bool | None = Query(default=None),
+    is_deleted: bool | None = Query(default=None),
+) -> Response:
+    _get_current_admin(request, x_admin_token)
+    try:
+        exported = await run_blocking(
+            get_container().admin_service.export_messages,
+            session_type="group",
+            session_id=session_id,
+            export_format=export_format,
+            start_at=start_at,
+            end_at=end_at,
+            order=order,
+            sender_user_id=sender_user_id,
+            role=role,
+            keyword=keyword,
+            is_reply=is_reply,
+            is_tool=is_tool,
+            is_deleted=is_deleted,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return _build_export_response(exported)
+
+
 @router.get("/messages/group/{session_id}/{message_id}")
 async def get_group_message_detail(
     session_id: int,
@@ -1202,6 +1264,46 @@ async def list_private_messages(
         is_tool=is_tool,
         is_deleted=is_deleted,
     )
+
+
+@router.get("/messages/private/{session_id}/export")
+async def export_private_messages(
+    session_id: int,
+    request: Request,
+    x_admin_token: str | None = Header(default=None),
+    export_format: str = Query(default="md", alias="format"),
+    start_at: str = Query(default=""),
+    end_at: str = Query(default=""),
+    order: str = Query(default="asc"),
+    sender_user_id: int | None = Query(default=None),
+    role: str = Query(default=""),
+    keyword: str = Query(default=""),
+    is_reply: bool | None = Query(default=None),
+    is_tool: bool | None = Query(default=None),
+    is_deleted: bool | None = Query(default=None),
+) -> Response:
+    _get_current_admin(request, x_admin_token)
+    try:
+        exported = await run_blocking(
+            get_container().admin_service.export_messages,
+            session_type="private",
+            session_id=session_id,
+            export_format=export_format,
+            start_at=start_at,
+            end_at=end_at,
+            order=order,
+            sender_user_id=sender_user_id,
+            role=role,
+            keyword=keyword,
+            is_reply=is_reply,
+            is_tool=is_tool,
+            is_deleted=is_deleted,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return _build_export_response(exported)
 
 
 @router.get("/messages/private/{session_id}/{message_id}")

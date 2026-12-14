@@ -7,10 +7,35 @@ export interface PagedResult<T = any> {
   total: number
 }
 
+export interface ChatExportResult {
+  blob: Blob
+  filename: string
+  count: number
+  total: number
+  truncated: boolean
+}
+
 const cleanParams = (params: Record<string, unknown>) =>
   Object.fromEntries(
     Object.entries(params).filter(([, value]) => value !== '' && value !== null && value !== undefined),
   )
+
+const parseExportFilename = (disposition: string | undefined, fallback: string) => {
+  if (!disposition) return fallback
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i)
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim())
+    } catch {
+      return utf8Match[1].trim()
+    }
+  }
+  const plainMatch = disposition.match(/filename="?([^";]+)"?/i)
+  if (plainMatch?.[1]) {
+    return plainMatch[1].trim()
+  }
+  return fallback
+}
 
 export const adminApi = {
   login(payload: { qq: number; token: string }) {
@@ -157,6 +182,22 @@ export const adminApi = {
   getGroupMessages(params: Record<string, unknown>) {
     return http.get<PagedResult>('/messages/group', { params: cleanParams(params) }).then((res) => res.data)
   },
+  exportGroupMessages(sessionId: number, params: Record<string, unknown>): Promise<ChatExportResult> {
+    const ext = String(params.format || 'md')
+    return http
+      .get<Blob>(`/messages/group/${sessionId}/export`, {
+        params: cleanParams(params),
+        responseType: 'blob',
+        timeout: 60000,
+      })
+      .then((res) => ({
+        blob: res.data,
+        filename: parseExportFilename(res.headers['content-disposition'], `chat_group_${sessionId}.${ext}`),
+        count: Number(res.headers['x-export-count'] || 0),
+        total: Number(res.headers['x-export-total'] || 0),
+        truncated: String(res.headers['x-export-truncated'] || '0') === '1',
+      }))
+  },
   getGroupMessageDetail(sessionId: number, messageId: number) {
     return http.get(`/messages/group/${sessionId}/${messageId}`).then((res) => res.data)
   },
@@ -180,6 +221,22 @@ export const adminApi = {
   },
   getPrivateMessages(params: Record<string, unknown>) {
     return http.get<PagedResult>('/messages/private', { params: cleanParams(params) }).then((res) => res.data)
+  },
+  exportPrivateMessages(sessionId: number, params: Record<string, unknown>): Promise<ChatExportResult> {
+    const ext = String(params.format || 'md')
+    return http
+      .get<Blob>(`/messages/private/${sessionId}/export`, {
+        params: cleanParams(params),
+        responseType: 'blob',
+        timeout: 60000,
+      })
+      .then((res) => ({
+        blob: res.data,
+        filename: parseExportFilename(res.headers['content-disposition'], `chat_private_${sessionId}.${ext}`),
+        count: Number(res.headers['x-export-count'] || 0),
+        total: Number(res.headers['x-export-total'] || 0),
+        truncated: String(res.headers['x-export-truncated'] || '0') === '1',
+      }))
   },
   getPrivateMessageDetail(sessionId: number, messageId: number) {
     return http.get(`/messages/private/${sessionId}/${messageId}`).then((res) => res.data)

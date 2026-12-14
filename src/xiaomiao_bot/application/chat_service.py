@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextvars
 import random
 import re
@@ -15,12 +16,15 @@ from nonebot.adapters.onebot.v11 import Bot, Event, Message, MessageSegment
 from nonebot.exception import FinishedException
 
 from ..adapters.onebot import MessageParser, build_text_messages, enrich_reply_context
+from ..core.async_blocking import run_blocking
 from ..core.config import settings
 from ..core.logging import get_logger
 from ..domain.models import ChatHandleResult
 from ..infrastructure.image_cache_store import ImageCacheStore
 from ..infrastructure.session_store import SessionStore
+from .admin_auth_service import AdminAuthService
 from .ai_service import AIService
+from .chat_export_service import ChatExportService
 from .command_service import CommandService
 
 logger = get_logger("聊天服务")
@@ -98,12 +102,16 @@ class ChatService:
         command_service: CommandService,
         ai_service: AIService,
         image_cache_store: ImageCacheStore | None = None,
+        chat_export_service: ChatExportService | None = None,
+        admin_auth_service: AdminAuthService | None = None,
     ) -> None:
         self.parser = parser
         self.session_store = session_store
         self.command_service = command_service
         self.ai_service = ai_service
         self.image_cache_store = image_cache_store or ai_service.image_cache_store
+        self.chat_export_service = chat_export_service or ChatExportService(session_store)
+        self.admin_auth_service = admin_auth_service
         self._session_queue_locks: dict[str, asyncio.Lock] = {}
         self._session_latest_tokens: dict[str, int] = {}
         self._session_token_counter = 0
@@ -219,6 +227,8 @@ class ChatService:
         if cmd:
             if cmd in {"image", "img", "生图", "画图"}:
                 return await self._handle_image_command(event, args, user_name, is_at_me)
+            if cmd in {"export", "导出", "导出记录"}:
+                return await self._handle_export_command(bot, event, args)
             try:
                 reply = await self.command_service.execute(event, cmd, args)
                 if reply is not None:
@@ -450,6 +460,129 @@ class ChatService:
                 settings.qq_message_chunk_chars,
             )
         return messages
+
+    def _is_admin_user(self, event: Event) -> bool:
+        user_id = int(getattr(event, "user_id", 0) or 0)
+        if user_id <= 0:
+            return False
+        if self.admin_auth_service is not None:
+            return self.admin_auth_service.is_admin_user(user_id)
+        return user_id == int(settings.admin_uid or 0)
+
+    async def _handle_export_command(
+        self,
+        bot: Bot,
+        event: Event,
+        args: str | None,
+    ) -> ChatHandleResult:
+        if not self._is_admin_user(event):
+            return ChatHandleResult(
+                should_finish=True,
+                finish_text="仅管理员可使用聊天记录导出命令。",
+            )
+        scope = self.session_store.get_scope(event)
+        try:
+            parsed = self.chat_export_service.parse_command_args(
+                args,
+                default_session_type=scope.session_type,
+                default_session_id=scope.session_id,
+            )
+        except ValueError as exc:
+            return ChatHandleResult(should_finish=True, finish_text=str(exc))
+
+        if parsed.get("show_help"):
+            return ChatHandleResult(
+                should_finish=True,
+                finish_text=self.chat_export_service.build_help_text(),
+            )
+
+        try:
+            exported = await run_blocking(
+                self.chat_export_service.export_messages,
+                session_type=str(parsed["session_type"]),
+                session_id=int(parsed["session_id"]),
+                export_format=str(parsed["export_format"]),
+                start_at=str(parsed["start_at"]),
+                end_at=str(parsed["end_at"]),
+                order=str(parsed["order"]),
+                is_deleted=parsed["is_deleted"],
+                is_tool=parsed["is_tool"],
+                max_rows=self.chat_export_service.DEFAULT_COMMAND_MAX_ROWS,
+            )
+        except (ValueError, LookupError) as exc:
+            return ChatHandleResult(should_finish=True, finish_text=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            logger.error("导出聊天记录失败: %s", exc)
+            return ChatHandleResult(
+                should_finish=True,
+                finish_text="导出聊天记录失败，请稍后重试或在管理后台导出。",
+            )
+
+        max_qq_upload_bytes = 15 * 1024 * 1024
+        if len(exported.content_bytes) > max_qq_upload_bytes:
+            size_mb = len(exported.content_bytes) / (1024 * 1024)
+            return ChatHandleResult(
+                should_finish=True,
+                finish_text=(
+                    f"导出文件体积为 {size_mb:.2f} MB（共 {exported.exported_count} 条），"
+                    "超过 QQ 端单次传输上限（15 MB），请缩短时间范围或前往管理后台下载。"
+                ),
+            )
+
+        encoded_file = f"base64://{base64.b64encode(exported.content_bytes).decode('ascii')}"
+        try:
+            if self._is_private_event(event):
+                await bot.call_api(
+                    "upload_private_file",
+                    user_id=int(getattr(event, "user_id", 0)),
+                    file=encoded_file,
+                    name=exported.filename,
+                )
+            else:
+                await bot.call_api(
+                    "upload_group_file",
+                    group_id=int(getattr(event, "group_id", 0)),
+                    file=encoded_file,
+                    name=exported.filename,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("上传导出聊天记录文件到 QQ 失败: filename=%s error=%s", exported.filename, exc)
+            return ChatHandleResult(
+                should_finish=True,
+                finish_text=f"聊天记录已生成（{exported.exported_count} 条），但上传 QQ 文件失败：{exc}。建议前往管理后台直接下载。",
+            )
+
+        range_text = (
+            f"{exported.start_at} ~ {exported.end_at}"
+            if exported.start_at and exported.end_at
+            else (
+                f"{exported.start_at} 至今"
+                if exported.start_at
+                else (f"最早 ~ {exported.end_at}" if exported.end_at else "全部时间")
+            )
+        )
+        truncate_note = (
+            f"（命中 {exported.total_matched} 条，已按单次上限截断为 {exported.exported_count} 条）"
+            if exported.truncated
+            else ""
+        )
+        logger.info(
+            "📤 QQ命令导出聊天记录成功: target=%s:%s format=%s count=%s filename=%s",
+            exported.session_type,
+            exported.session_id,
+            exported.export_format,
+            exported.exported_count,
+            exported.filename,
+        )
+        return ChatHandleResult(
+            should_finish=True,
+            finish_text=(
+                f"已导出并上传文件：{exported.filename}\n"
+                f"会话：{exported.session_name}（{exported.session_id}）\n"
+                f"时间范围：{range_text}\n"
+                f"记录条数：{exported.exported_count} 条{truncate_note}"
+            ),
+        )
 
     async def _handle_image_command(
         self,
