@@ -29,3 +29,20 @@ CFG_PROMPT_LOGIC_AT_ME = "prompt_logic_at_me"
 CFG_PROMPT_LOGIC_POKE = "prompt_logic_poke"
 CFG_PROMPT_LOGIC_GROUP = "prompt_logic_group"
 CFG_PROMPT_SUMMARY_SYSTEM = "prompt_summary_system"
+
+# Tencent official QQ Bot UIN ranges:
+# - 2854196306..2854216399 (built-in official bots including Q群管家 2854196310)
+# - 3889000000..3889999999 (QQ Open Platform official group bots)
+OFFICIAL_QQ_BOT_UIN_RANGES: tuple[tuple[int, int], ...] = (
+    (2854196306, 2854216399),
+    (3889000000, 3889999999),
+)
+
+
+def is_official_qq_bot(user_id: int | str | None) -> bool:
+    """Return True if user_id falls in Tencent's reserved official QQ bot UIN ranges."""
+    try:
+        uid = int(user_id or 0)
+    except (TypeError, ValueError):
+        return False
+    return any(low <= uid <= high for low, high in OFFICIAL_QQ_BOT_UIN_RANGES)

@@ -258,7 +258,7 @@ class AIService:
         history: list[dict[str, Any]],
         is_private: bool,
     ) -> list[dict[str, Any]]:
-        if not self.is_summary_enabled():
+        if not self.is_summary_enabled() or not self.session_store.is_summary_enabled(event):
             return history
         if self.summary_only_group() and is_private:
             return history

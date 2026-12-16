@@ -7,6 +7,7 @@ import base64
 import contextvars
 import random
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,6 +19,7 @@ from nonebot.exception import FinishedException
 from ..adapters.onebot import MessageParser, build_text_messages, enrich_reply_context
 from ..core.async_blocking import run_blocking
 from ..core.config import settings
+from ..core.constants import is_official_qq_bot
 from ..core.logging import get_logger
 from ..domain.models import ChatHandleResult
 from ..infrastructure.image_cache_store import ImageCacheStore
@@ -118,9 +120,17 @@ class ChatService:
         self._session_token_lock = asyncio.Lock()
         self._last_group_auto_reply_at: dict[int, datetime] = {}
         self.group_auto_reply_cooldown_seconds = 90
+        self._group_user_repeat_history: dict[tuple[int, int], list[tuple[float, str]]] = {}
+        self._group_user_loop_cooldown_until: dict[tuple[int, int], float] = {}
+        self.loop_repeat_window_seconds = 120.0
+        self.loop_repeat_threshold = 2
+        self.loop_cooldown_seconds = 180.0
+        self._loop_tracking_max_keys = 512
 
     def should_queue_event(self, bot: Bot, event: Event) -> bool:
         """需要机器人主动回复的事件进入同会话等待队列。"""
+        if is_official_qq_bot(getattr(event, "user_id", 0)):
+            return False
         if self._is_private_event(event):
             return True
         return self.parser.check_at_bot(bot, event)
@@ -131,6 +141,8 @@ class ChatService:
             getattr(event, "notice_type", "") != "notify"
             or getattr(event, "sub_type", "") != "poke"
         ):
+            return False
+        if is_official_qq_bot(getattr(event, "user_id", 0)):
             return False
         return int(getattr(event, "target_id", 0) or 0) == int(bot.self_id)
 
@@ -204,6 +216,15 @@ class ChatService:
         return checker() if checker is not None else True
 
     async def handle_event(self, bot: Bot, event: Event) -> ChatHandleResult:
+        sender_id = int(getattr(event, "user_id", 0) or 0)
+        if is_official_qq_bot(sender_id):
+            logger.info(
+                "🤖 忽略 QQ 官方机器人消息: user_id=%s group_id=%s",
+                sender_id,
+                getattr(event, "group_id", "private"),
+            )
+            return ChatHandleResult()
+
         is_at_me = self.parser.check_at_bot(bot, event)
         msg = await self.parser.parse_message(bot, event)
         msg = await enrich_reply_context(bot, event, msg)
@@ -226,6 +247,9 @@ class ChatService:
         cmd, args = self.command_service.parse_command(command_msg)
         if cmd:
             if cmd in {"image", "img", "生图", "画图"}:
+                if self.session_store.is_sleeping(event) or not self.session_store.is_ai_enabled(event):
+                    logger.info("🔕 当前会话已关闭 AI 或处于睡眠状态，跳过生图命令")
+                    return ChatHandleResult()
                 return await self._handle_image_command(event, args, user_name, is_at_me)
             if cmd in {"export", "导出", "导出记录"}:
                 return await self._handle_export_command(bot, event, args)
@@ -238,6 +262,12 @@ class ChatService:
 
         if self.session_store.is_sleeping(event):
             logger.info("😴 当前会话处于睡眠状态，跳过回复")
+            return ChatHandleResult()
+
+        if not self.session_store.is_ai_enabled(event):
+            self._append_silent_user_message(event, msg, user_name, is_at_me)
+            logger.info("🔕 当前会话已关闭 AI 对话，跳过回复")
+            await self.ai_service.maybe_summarize_memory(event)
             return ChatHandleResult()
 
         decision = self._decide_reply(bot, event, msg, is_at_me)
@@ -255,19 +285,41 @@ class ChatService:
                 await self.ai_service.maybe_summarize_memory(event)
                 return ChatHandleResult()
 
+        group_id = int(getattr(event, "group_id", 0) or 0)
+        loop_signature = self._normalize_loop_signature(msg)
+        if group_id > 0 and sender_id > 0:
+            if self._is_group_user_loop_blocked(group_id, sender_id, loop_signature, time.monotonic()):
+                self._append_silent_user_message(event, msg, user_name, is_at_me)
+                logger.warning(
+                    "🔁 检测到疑似循环对话，已熔断冷却: group_id=%s user_id=%s",
+                    group_id,
+                    sender_id,
+                )
+                await self.ai_service.maybe_summarize_memory(event)
+                return ChatHandleResult()
+
         should_reply, reply_content = await self.ai_service.process_message(
             event,
             msg,
             user_name,
             is_at_me,
-            should_continue=self._current_queue_is_latest,
+            should_continue=lambda: self._should_continue_ai_reply(event),
         )
         if should_reply and reply_content:
+            if self.session_store.is_sleeping(event) or not self.session_store.is_ai_enabled(event):
+                logger.info("🔕 AI 回复发送前会话已关闭或进入睡眠，取消发送")
+                return ChatHandleResult()
+            send_messages = [m for m in self._build_reply_messages(event, reply_content) if len(m) > 0]
+            if not send_messages:
+                logger.info("ℹ️ 回复内容过滤后为空，跳过发送")
+                return ChatHandleResult()
             logger.info("✅ AI已生成回复，准备发送")
             self._remember_group_auto_reply(event, is_at_me)
+            if group_id > 0 and sender_id > 0:
+                self._record_group_user_reply(group_id, sender_id, loop_signature, time.monotonic())
             return ChatHandleResult(
                 should_send=True,
-                send_messages=self._build_reply_messages(event, reply_content),
+                send_messages=send_messages,
             )
         logger.info("ℹ️ 本次未生成可发送回复")
         return ChatHandleResult()
@@ -338,6 +390,76 @@ class ChatService:
         if group_id > 0:
             self._last_group_auto_reply_at[group_id] = datetime.now()
 
+    def _should_continue_ai_reply(self, event: Event) -> bool:
+        return (
+            self._current_queue_is_latest()
+            and not self.session_store.is_sleeping(event)
+            and self.session_store.is_ai_enabled(event)
+        )
+
+    @classmethod
+    def _normalize_loop_signature(cls, msg: str) -> str:
+        text = cls._strip_leading_bot_mention(msg)
+        return re.sub(r"\s+", " ", text).strip()[:200]
+
+    def _prune_loop_tracking(self, now: float) -> None:
+        expired_cooldowns = [
+            key for key, until in self._group_user_loop_cooldown_until.items() if now >= until
+        ]
+        for key in expired_cooldowns:
+            self._group_user_loop_cooldown_until.pop(key, None)
+
+        cutoff = now - self.loop_repeat_window_seconds
+        stale_keys: list[tuple[int, int]] = []
+        for key, entries in self._group_user_repeat_history.items():
+            fresh = [(ts, sig) for ts, sig in entries if ts >= cutoff]
+            if fresh:
+                self._group_user_repeat_history[key] = fresh[-8:]
+            else:
+                stale_keys.append(key)
+        for key in stale_keys:
+            self._group_user_repeat_history.pop(key, None)
+
+        while len(self._group_user_repeat_history) > self._loop_tracking_max_keys:
+            oldest_key = next(iter(self._group_user_repeat_history))
+            self._group_user_repeat_history.pop(oldest_key, None)
+
+    def _is_group_user_loop_blocked(
+        self,
+        group_id: int,
+        user_id: int,
+        signature: str,
+        now: float,
+    ) -> bool:
+        self._prune_loop_tracking(now)
+        key = (group_id, user_id)
+        if now < self._group_user_loop_cooldown_until.get(key, 0.0):
+            return True
+        if not signature:
+            return False
+        entries = self._group_user_repeat_history.get(key, [])
+        repeat_count = sum(1 for _, prev_sig in entries if prev_sig == signature)
+        if repeat_count >= self.loop_repeat_threshold:
+            self._group_user_loop_cooldown_until[key] = now + self.loop_cooldown_seconds
+            return True
+        return False
+
+    def _record_group_user_reply(
+        self,
+        group_id: int,
+        user_id: int,
+        signature: str,
+        now: float,
+    ) -> None:
+        if not signature:
+            return
+        self._prune_loop_tracking(now)
+        key = (group_id, user_id)
+        entries = self._group_user_repeat_history.setdefault(key, [])
+        entries.append((now, signature))
+        if len(entries) > 8:
+            del entries[:-8]
+
     def _is_group_auto_reply_on_cooldown(self, group_id: int) -> bool:
         last_at = self._last_group_auto_reply_at.get(group_id)
         if not last_at:
@@ -392,8 +514,12 @@ class ChatService:
         if getattr(event, "notice_type", "") != "notify" or getattr(event, "sub_type", "") != "poke":
             return ChatHandleResult()
 
+        actor_id = int(getattr(event, "user_id", 0) or 0)
+        if is_official_qq_bot(actor_id):
+            return ChatHandleResult()
+
         scope = self.session_store.get_scope(event)
-        actor_name = await self._resolve_poke_name(bot, event, int(getattr(event, "user_id", 0) or 0))
+        actor_name = await self._resolve_poke_name(bot, event, actor_id)
         target_id = int(getattr(event, "target_id", 0) or 0)
         target_name = await self._resolve_poke_target_name(bot, event, target_id)
         poke_text = self._build_poke_text(event, actor_name, target_name)
@@ -409,7 +535,7 @@ class ChatService:
         synthetic_event = _SyntheticNoticeEvent(
             session_type=scope.session_type,
             session_id=scope.session_id,
-            user_id=int(getattr(event, "user_id", 0) or 0),
+            user_id=actor_id,
             user_name=actor_name,
             group_name=getattr(event, "group_name", None),
         )
@@ -425,6 +551,12 @@ class ChatService:
             await self.ai_service.maybe_summarize_memory(synthetic_event)
             return ChatHandleResult()
 
+        if not self.session_store.is_ai_enabled(synthetic_event):
+            self.session_store.append_user_message(synthetic_event, context_msg, is_at_bot=False)
+            logger.info("🔕 当前会话已关闭 AI 对话，忽略拍一拍触发回复")
+            await self.ai_service.maybe_summarize_memory(synthetic_event)
+            return ChatHandleResult()
+
         if target_id != int(bot.self_id):
             self.session_store.append_user_message(synthetic_event, context_msg, is_at_bot=False)
             await self.ai_service.maybe_summarize_memory(synthetic_event)
@@ -436,13 +568,21 @@ class ChatService:
             actor_name,
             False,
             is_poke=True,
-            should_continue=self._current_queue_is_latest,
+            should_continue=lambda: self._should_continue_ai_reply(synthetic_event),
         )
         if should_reply and reply_content:
+            if self.session_store.is_sleeping(synthetic_event) or not self.session_store.is_ai_enabled(
+                synthetic_event
+            ):
+                logger.info("🔕 拍一拍回复发送前会话已关闭或进入睡眠，取消发送")
+                return ChatHandleResult()
+            send_messages = [m for m in self._build_reply_messages(synthetic_event, reply_content) if len(m) > 0]
+            if not send_messages:
+                return ChatHandleResult()
             logger.info("✅ 拍一拍触发了强制回复")
             return ChatHandleResult(
                 should_send=True,
-                send_messages=self._build_reply_messages(synthetic_event, reply_content),
+                send_messages=send_messages,
             )
         return ChatHandleResult()
 

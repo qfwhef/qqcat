@@ -8,6 +8,7 @@ from typing import Any
 
 from nonebot.adapters.onebot.v11 import Bot, Event, Message, MessageSegment
 
+from ...core.constants import is_official_qq_bot
 from ...core.text_splitting import split_text_chunks
 
 
@@ -15,15 +16,27 @@ def build_at_message(reply_content: str) -> Message:
     msg = Message()
     pattern = re.compile(r"(\[@(\d+)\])|(?<![\w/])[@＠](\d{5,20})(?!\d)")
     last_end = 0
+    skipped_bot_at = False
     for match in pattern.finditer(reply_content):
         text_before = reply_content[last_end:match.start()]
+        if skipped_bot_at:
+            text_before = text_before.lstrip()
+            skipped_bot_at = False
         if text_before:
             msg += MessageSegment.text(text_before)
         qq = match.group(2) or match.group(3)
         if qq:
-            msg += MessageSegment.at(int(qq))
+            qq_num = int(qq)
+            # Never emit a real QQ @ segment targeting official QQ bots (e.g. Q群管家),
+            # since mentioning them triggers automatic replies and bot-to-bot loops.
+            if is_official_qq_bot(qq_num):
+                skipped_bot_at = True
+            else:
+                msg += MessageSegment.at(qq_num)
         last_end = match.end()
     tail = reply_content[last_end:]
+    if skipped_bot_at:
+        tail = tail.lstrip()
     if tail:
         msg += MessageSegment.text(tail)
     return msg

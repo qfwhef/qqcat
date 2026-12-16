@@ -43,6 +43,18 @@ class SessionStore:
         row = self._get_config_row(self.get_scope(event))
         return bool(row and row.get("is_sleeping"))
 
+    def is_ai_enabled(self, event: Event) -> bool:
+        row = self._get_config_row(self.get_scope(event))
+        if not row or row.get("enable_ai") is None:
+            return True
+        return bool(row.get("enable_ai"))
+
+    def is_summary_enabled(self, event: Event) -> bool:
+        row = self._get_config_row(self.get_scope(event))
+        if not row or row.get("enable_summary") is None:
+            return True
+        return bool(row.get("enable_summary"))
+
     def set_sleeping(self, event: Event, sleeping: bool) -> None:
         scope = self.get_scope(event)
         if scope.session_type == "group":
