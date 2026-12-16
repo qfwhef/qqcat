@@ -953,9 +953,9 @@ class AIService:
         frequency_penalty = runtime_snapshot.get("frequency_penalty")
         enable_thinking = bool(runtime_snapshot.get("enable_thinking", False))
 
+        client = self._get_openai_client()
         while retry_count <= max_retries:
             try:
-                client = self._get_openai_client()
                 kwargs: dict[str, Any] = {
                     "model": model,
                     "messages": messages,
@@ -983,10 +983,11 @@ class AIService:
                     err_text = str(exc).lower()
                     if "unexpected keyword argument" in err_text and ("tools" in err_text or "tool_choice" in err_text):
                         raise ToolArgsNotSupportedError(str(exc)) from exc
-                    if "unexpected keyword argument" in err_text:
-                        kwargs.pop("extra_body", None)
-                        kwargs.pop("include_reasoning", None)
-                        return await client.chat.completions.create(**kwargs)
+                    if (enable_thinking and "unexpected keyword argument" in err_text
+                            and "extra_body" in err_text and retry_count < max_retries):
+                        enable_thinking = False
+                        retry_count += 1
+                        continue
                     raise
             except (RateLimitError, APIStatusError) as exc:
                 err_text = str(exc).lower()
@@ -1001,7 +1002,10 @@ class AIService:
                     for token in ("reasoning", "thinking", "extra_body", "unrecognized request argument")
                 ):
                     logger.warning("模型接口拒绝深度思考/推理参数，剥离后重试: %s", exc)
-                    kwargs.pop("extra_body", None)
+                    if retry_count >= max_retries:
+                        raise
+                    enable_thinking = False
+                    retry_count += 1
                     continue
                 if allow_tools and self.enable_tools and any(
                     token in err_text
@@ -1469,6 +1473,6 @@ class AIService:
         cache_key = (api_key, base_url)
         client = self._client_cache.get(cache_key)
         if client is None:
-            client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+            client = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0, timeout=90.0)
             self._client_cache[cache_key] = client
         return client
