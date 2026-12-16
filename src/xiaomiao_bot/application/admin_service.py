@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 import subprocess
@@ -43,6 +44,7 @@ from ..infrastructure.runtime_config_store import RuntimeConfigStore
 from ..infrastructure.session_store import session_store
 from ..tools import ToolRegistry
 from ..tools.mcp_descriptions import localize_mcp_tool
+from .delivery import is_bot_ready
 
 logger = get_logger("后台服务")
 
@@ -386,15 +388,16 @@ class AdminService:
             }
         )
 
-        bots = get_bots()
-        onebot_ok = bool(bots)
+        bots = list(get_bots().values())
+        ready = sum(await asyncio.gather(*(is_bot_ready(bot) for bot in bots)))
+        onebot_ok = bool(bots) and ready == len(bots)
         checks.append(
             {
                 "key": "onebot",
                 "label": "OneBot / NapCat",
                 "ok": onebot_ok,
                 "status": "normal" if onebot_ok else "warning",
-                "message": f"已连接 {len(bots)} 个 Bot" if onebot_ok else "当前没有 OneBot 连接",
+                "message": f"QQ 在线且可用 {ready}/{len(bots)}" if bots else "当前没有 OneBot 连接",
             }
         )
 
