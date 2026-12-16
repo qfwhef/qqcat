@@ -7,11 +7,13 @@ from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, Mock
 
 import httpx
-from nonebot.adapters.onebot.v11 import Message
+from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from nonebot.adapters.onebot.v11.exception import ActionFailed
 from openai import APIStatusError
 
 from xiaomiao_bot.adapters.onebot import MessageParser
 from xiaomiao_bot.application.ai_service import AIService
+from xiaomiao_bot.application.delivery import MissingReceipt, deliver_reply
 from xiaomiao_bot.domain.models import SummaryState
 from xiaomiao_bot.infrastructure.runtime_config_store import RuntimeConfigStore
 from xiaomiao_bot.infrastructure.session_store import SessionStore
@@ -41,6 +43,58 @@ def make_ai():
 
 
 class DeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_reply(self):
+        messages = [
+            Message(MessageSegment.text("part") + MessageSegment.at(12345)),
+            Message("two"),
+            Message("three"),
+        ]
+        for error, status in [
+            (ActionFailed(retcode=16), "failed"),
+            (ActionFailed(retcode=1504), "unknown"),
+            (TimeoutError(), "unknown"),
+            (asyncio.CancelledError(), "unknown"),
+        ]:
+            store = Mock()
+            confirmed = Mock()
+            send = AsyncMock(side_effect=[{"message_id": 100}, error])
+            with self.assertRaises(type(error)):
+                await deliver_reply(
+                    store, None, messages, "model", send, on_first_confirmed=confirmed
+                )
+            self.assertEqual(send.await_count, 2)
+            confirmed.assert_called_once()
+            store.append_assistant_message.assert_called_once()
+            call = store.append_assistant_message.call_args
+            self.assertEqual(call.args[1], "part[@12345]")
+            self.assertEqual(call.kwargs["platform_message_id"], "100")
+            self.assertEqual(
+                store.fail_delivery.call_args.args[:3], (call.kwargs["delivery"][0], 2, status)
+            )
+
+    async def test_invalid_receipts(self):
+        for receipt in (None, {}, {"message_id": 0}, {"message_id": True}, {"message_id": "bad"}):
+            store = Mock()
+            with self.assertRaises(MissingReceipt):
+                await deliver_reply(
+                    store, None, [Message("hi")], "model", AsyncMock(return_value=receipt)
+                )
+            store.append_assistant_message.assert_not_called()
+            self.assertEqual(store.fail_delivery.call_args.args[2], "unknown")
+
+    async def test_image_stores_description_only(self):
+        store = Mock()
+        image = Message(MessageSegment.image("base64://dummy"))
+        await deliver_reply(
+            store,
+            None,
+            [image],
+            "image",
+            AsyncMock(return_value={"message_id": 1}),
+            image_description="[图片:AI生成]",
+        )
+        self.assertEqual(store.append_assistant_message.call_args.args[1], "[图片:AI生成]")
+
     async def test_reuse_adapter_quote(self):
         bot = Obj(get_msg=AsyncMock(), self_id=1)
         event = Obj(

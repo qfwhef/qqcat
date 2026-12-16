@@ -358,3 +358,21 @@ CREATE TABLE IF NOT EXISTS bot_config_change_log (
     PRIMARY KEY (id),
     KEY idx_config_change_domain_time (config_domain, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='配置变更审计日志表';
+
+CREATE TABLE IF NOT EXISTS bot_reply_delivery (
+    reply_id CHAR(32) NOT NULL,
+    chunk_index INT UNSIGNED NOT NULL,
+    chunk_count INT UNSIGNED NOT NULL,
+    session_type VARCHAR(16) NOT NULL,
+    session_id BIGINT NOT NULL,
+    source_message_id VARCHAR(64) NULL,
+    model_name VARCHAR(128) NULL,
+    status VARCHAR(16) NOT NULL,
+    platform_message_id VARCHAR(64) NULL,
+    error_code VARCHAR(64) NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (reply_id, chunk_index),
+    KEY idx_delivery_status (status, created_at),
+    KEY idx_delivery_session (session_type, session_id, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

@@ -9,6 +9,7 @@ from threading import Lock
 from typing import Any
 
 from nonebot.adapters.onebot.v11 import Event, GroupMessageEvent
+from pymysql.err import IntegrityError
 
 from ..core.config import settings
 from ..core.logging import get_logger
@@ -27,6 +28,7 @@ class SessionStore:
     def __init__(self) -> None:
         self._schema_lock = Lock()
         self._registry_schema_ready = False
+        self._delivery_schema_ready = False
         self._known_tables: set[str] = set()
 
     @staticmethod
@@ -120,14 +122,71 @@ class SessionStore:
         scope = self.get_scope(event)
         self._ensure_session_config(scope, event)
         row = self._build_user_message_row(event, scope, content, is_at_bot=is_at_bot)
-        row_id = self._insert_message_row(scope, row, display_name=self._scope_display_name(scope, event))
+        try:
+            row_id = self._insert_message_row(scope, row, display_name=self._scope_display_name(scope, event))
+        except IntegrityError as exc:
+            if exc.args[0] == 1062 and "uk_platform_message" in str(exc) and row[0]:
+                return 0  # This exact platform event was already processed.
+            raise
         logger.info("写入用户消息: session=%s:%s row_id=%s", scope.session_type, scope.session_id, row_id)
         return row_id
 
-    def append_assistant_message(self, event: Event, content: str, *, model_name: str | None = None) -> int:
+    def begin_delivery(
+        self, event: Event, reply_id: str, index: int, count: int, model_name: str,
+    ) -> None:
+        if not self._delivery_schema_ready:
+            with self._schema_lock:
+                if not self._delivery_schema_ready:
+                    database.execute("""
+                        CREATE TABLE IF NOT EXISTS bot_reply_delivery (
+                            reply_id CHAR(32) NOT NULL,
+                            chunk_index INT UNSIGNED NOT NULL,
+                            chunk_count INT UNSIGNED NOT NULL,
+                            session_type VARCHAR(16) NOT NULL,
+                            session_id BIGINT NOT NULL,
+                            source_message_id VARCHAR(64) NULL,
+                            model_name VARCHAR(128) NULL,
+                            status VARCHAR(16) NOT NULL,
+                            platform_message_id VARCHAR(64) NULL,
+                            error_code VARCHAR(64) NULL,
+                            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                            PRIMARY KEY (reply_id, chunk_index),
+                            KEY idx_delivery_status (status, created_at),
+                            KEY idx_delivery_session (session_type, session_id, created_at)
+                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                    """, ())
+                    self._delivery_schema_ready = True
         scope = self.get_scope(event)
-        row = self._build_assistant_message_row(event, scope, content, model_name=model_name)
-        row_id = self._insert_message_row(scope, row, display_name=self._scope_display_name(scope, event))
+        database.execute(
+            """INSERT INTO bot_reply_delivery(
+                   reply_id, chunk_index, chunk_count, session_type, session_id,
+                   source_message_id, model_name, status
+               ) VALUES(%s, %s, %s, %s, %s, %s, %s, 'pending')""",
+            (reply_id, index, count, scope.session_type, scope.session_id,
+             getattr(event, "message_id", None), model_name),
+        )
+
+    def fail_delivery(self, reply_id: str, index: int, status: str, error_code: str) -> None:
+        if status not in {"failed", "unknown"}:
+            raise ValueError("invalid delivery status")
+        database.execute(
+            """UPDATE bot_reply_delivery SET status=%s, error_code=%s
+               WHERE reply_id=%s AND chunk_index=%s AND status='pending'""",
+            (status, error_code[:64], reply_id, index),
+        )
+
+    def append_assistant_message(
+        self, event: Event, content: str, *, model_name: str | None = None,
+        platform_message_id: str | None = None, delivery: tuple[str, int] | None = None,
+    ) -> int:
+        scope = self.get_scope(event)
+        row = self._build_assistant_message_row(
+            event, scope, content, model_name=model_name, platform_message_id=platform_message_id,
+        )
+        row_id = self._insert_message_row(
+            scope, row, display_name=self._scope_display_name(scope, event), delivery=delivery,
+        )
         logger.info(
             "写入AI回复消息: session=%s:%s row_id=%s model=%s",
             scope.session_type,
@@ -1030,7 +1089,10 @@ class SessionStore:
             (scope.session_id,),
         )
 
-    def _insert_message_row(self, scope: SessionScope, row: tuple[Any, ...], *, display_name: str | None) -> int:
+    def _insert_message_row(
+        self, scope: SessionScope, row: tuple[Any, ...], *, display_name: str | None,
+        delivery: tuple[str, int] | None = None,
+    ) -> int:
         table_name = self._message_table(scope, create=True, display_name=display_name)
         if scope.session_type == "group":
             sql = f"""
@@ -1073,6 +1135,14 @@ class SessionStore:
             )
             if cursor.rowcount != 1:
                 raise RuntimeError("message registry changed during insert")
+            if delivery is not None:
+                cursor.execute(
+                    """UPDATE bot_reply_delivery SET status='confirmed', platform_message_id=%s
+                       WHERE reply_id=%s AND chunk_index=%s AND status='pending'""",
+                    (row[0], *delivery),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("delivery is no longer pending")
         return row_id
 
     def _build_user_message_row(
@@ -1148,12 +1218,13 @@ class SessionStore:
         content: str,
         *,
         model_name: str | None,
+        platform_message_id: str | None,
     ) -> tuple[Any, ...]:
         created_at = datetime.now()
         message_type = self._detect_message_type(content)
         if scope.session_type == "group":
             return (
-                None,
+                platform_message_id,
                 self._get_group_name(event),
                 None,
                 None,
@@ -1175,7 +1246,7 @@ class SessionStore:
                 created_at,
             )
         return (
-            None,
+            platform_message_id,
             self._get_user_nickname(event),
             None,
             None,

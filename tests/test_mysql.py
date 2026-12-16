@@ -91,6 +91,63 @@ class MySQLTest(unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=10)
 
+    def test_group_and_private_delivery_and_rollback(self):
+        store = SessionStore()
+        for group in (None, 125):
+            event = SimpleNamespace(user_id=23, group_id=group, message_id=11)
+            scope = store.get_scope(event)
+            self.assertEqual(store.append_user_message(event, "hello", is_at_bot=True), 1)
+            self.assertEqual(store.append_user_message(event, "duplicate", is_at_bot=True), 0)
+            rid = scope.session_type
+            store.begin_delivery(event, rid, 1, 2, "mock")
+            store.append_assistant_message(
+                event, "one", platform_message_id="10001", delivery=(rid, 1)
+            )
+            store.begin_delivery(event, rid, 2, 2, "mock")
+            store.fail_delivery(rid, 2, "unknown", "1504")
+            with self.assertRaises(RuntimeError):
+                store.append_assistant_message(
+                    event, "unconfirmed", platform_message_id="10002", delivery=(rid, 2)
+                )
+            statuses = self.db.fetch_all(
+                "SELECT status FROM bot_reply_delivery WHERE reply_id=%s ORDER BY chunk_index",
+                (rid,),
+            )
+            self.assertEqual([x["status"] for x in statuses], ["confirmed", "unknown"])
+            self.assertEqual(store._registry_row(scope)["total_messages"], 2)
+            self.assertEqual(
+                store._find_message_by_platform_id(scope, "10001")["role"], "assistant"
+            )
+            history, _ = store.get_chat_context(event, 1)
+            self.assertEqual(history, [{"role": "assistant", "content": "one"}])
+            state = store.get_summary_state(event)
+            batch = store.summary_batch(event, 0, 1, 3)
+            self.assertEqual(len(batch), 2)
+            self.assertTrue(
+                store.save_summary(
+                    event,
+                    "first",
+                    previous=state,
+                    source=batch[:1],
+                    cooldown_until=int(time.time()),
+                )
+            )
+            self.assertFalse(
+                store.save_summary(
+                    event, "stale", previous=state, source=batch, cooldown_until=int(time.time())
+                )
+            )
+            self.assertEqual(store.get_summary_state(event).last_summary_message_id, 1)
+            self.assertEqual(store.get_chat_context(event, batch[1]["id"]), ([], "first"))
+            store.clear_history(event)
+            self.assertIsNone(store.get_chat_context(event, 1))
+            self.assertFalse(
+                store.save_summary(
+                    event, "stale", previous=state, source=batch, cooldown_until=int(time.time())
+                )
+            )
+            self.assertEqual(store.get_summary(event), "")
+
     def test_steady_state_does_not_recount_history(self):
         store = SessionStore()
         event = SimpleNamespace(user_id=43, group_id=801, message_id=55)
