@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TypeVar
+from weakref import WeakValueDictionary
 
 from nonebot.adapters.onebot.v11 import Bot, Event, Message, MessageSegment
 from nonebot.exception import FinishedException
@@ -56,7 +57,7 @@ class _SyntheticNoticeEvent:
         self.user_id = int(user_id)
         self.group_id = int(session_id) if session_type == "group" else None
         self.group_name = group_name
-        self.message_id = int(datetime.now().timestamp() * 1000)
+        self.message_id = f"poke-{time.time_ns()}"
         self.message = []
         self.reply = None
         self.sender = _SyntheticSender(nickname=user_name, card=user_name)
@@ -114,10 +115,9 @@ class ChatService:
         self.image_cache_store = image_cache_store or ai_service.image_cache_store
         self.chat_export_service = chat_export_service or ChatExportService(session_store)
         self.admin_auth_service = admin_auth_service
-        self._session_queue_locks: dict[str, asyncio.Lock] = {}
+        self._session_queue_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._session_latest_tokens: dict[str, int] = {}
         self._session_token_counter = 0
-        self._session_token_lock = asyncio.Lock()
         self._last_group_auto_reply_at: dict[int, datetime] = {}
         self.group_auto_reply_cooldown_seconds = 90
         self._group_user_repeat_history: dict[tuple[int, int], list[tuple[float, str]]] = {}
@@ -163,46 +163,33 @@ class ChatService:
     ) -> _T:
         scope = self.session_store.get_scope(event)
         queue_key = f"{scope.session_type}:{scope.session_id}"
-        token = await self._mark_latest_queue_token(queue_key) if coalesce else 0
-        if coalesce and debounce_seconds > 0:
-            await asyncio.sleep(debounce_seconds)
-            if not self._is_latest_queue_token(queue_key, token):
-                logger.info("⏭️ 会话回复已被更新触发覆盖，跳过旧请求: session=%s", queue_key)
-                return self._stale_result(stale_result_factory)
+        # Debounce the same sender only.
+        sender_key = f"{queue_key}:{event.user_id}:{getattr(event, 'notice_type', 'chat')}"
+        self._session_token_counter += 1
+        token = self._session_token_counter
+        if coalesce:
+            self._session_latest_tokens[sender_key] = token
 
-        lock = self._session_queue_locks.setdefault(queue_key, asyncio.Lock())
-        if lock.locked():
-            logger.info("⏳ 会话回复队列等待中: session=%s", queue_key)
-        async with lock:
-            if coalesce and not self._is_latest_queue_token(queue_key, token):
-                logger.info("⏭️ 会话回复排队期间被新触发覆盖: session=%s", queue_key)
+        def latest() -> bool:
+            return not coalesce or self._session_latest_tokens.get(sender_key) == token
+
+        try:
+            if coalesce and debounce_seconds > 0:
+                await asyncio.sleep(debounce_seconds)
+            if not latest():
                 return self._stale_result(stale_result_factory)
-            logger.info("▶️ 会话回复队列开始处理: session=%s", queue_key)
-            checker_token = (
-                _QUEUE_LATEST_CHECKER.set(lambda: self._is_latest_queue_token(queue_key, token))
-                if coalesce
-                else None
-            )
-            try:
-                result = await action()
-            finally:
-                if checker_token is not None:
+            lock = self._session_queue_locks.setdefault(queue_key, asyncio.Lock())
+            async with lock:
+                if not latest():
+                    return self._stale_result(stale_result_factory)
+                checker_token = _QUEUE_LATEST_CHECKER.set(latest)
+                try:
+                    return await action()
+                finally:
                     _QUEUE_LATEST_CHECKER.reset(checker_token)
-            if coalesce and not self._is_latest_queue_token(queue_key, token):
-                logger.info("⏭️ AI已生成但不是最新触发，取消发送旧回复: session=%s", queue_key)
-                return self._stale_result(stale_result_factory)
-            logger.info("✅ 会话回复队列处理完成: session=%s", queue_key)
-            return result
-
-    async def _mark_latest_queue_token(self, queue_key: str) -> int:
-        async with self._session_token_lock:
-            self._session_token_counter += 1
-            token = self._session_token_counter
-            self._session_latest_tokens[queue_key] = token
-            return token
-
-    def _is_latest_queue_token(self, queue_key: str, token: int) -> bool:
-        return self._session_latest_tokens.get(queue_key) == token
+        finally:
+            if coalesce and latest():
+                self._session_latest_tokens.pop(sender_key, None)
 
     @staticmethod
     def _stale_result(stale_result_factory: Callable[[], _T] | None) -> _T:
