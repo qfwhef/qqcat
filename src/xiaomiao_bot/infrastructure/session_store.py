@@ -247,7 +247,6 @@ class SessionStore:
                 f"UPDATE {self._quoted_table_name(table_name)} SET is_deleted = 1, deleted_at = CURRENT_TIMESTAMP WHERE id >= %s AND id <= %s",
                 (min(active_ids), max(active_ids)),
             )
-        self._sync_message_registry(scope, display_name=self._scope_display_name(scope, event))
         trimmed = history[-(max_history * 2) :]
         for item in trimmed:
             role = str(item.get('role', 'user'))
@@ -268,7 +267,6 @@ class SessionStore:
                 f"UPDATE {self._quoted_table_name(message_table)} SET is_deleted = 1, deleted_at = CURRENT_TIMESTAMP WHERE is_deleted = 0",
                 (),
             )
-            self._sync_message_registry(scope, display_name=self._scope_display_name(scope, event))
         database.execute(f"UPDATE {summary_table} SET is_active = 0 WHERE {summary_key} = %s", (scope.session_id,))
         database.execute(
             f"""
@@ -867,8 +865,6 @@ class SessionStore:
         )
         if affected == 0:
             return None
-        scope = SessionScope(session_type=session_type, session_id=int(session_id))
-        self._sync_message_registry(scope)
         return self.get_message_for_admin(
             session_type=session_type,
             session_id=session_id,
@@ -893,7 +889,6 @@ class SessionStore:
         )
         if affected:
             scope = SessionScope(session_type=session_type, session_id=int(session_id))
-            self._sync_message_registry(scope)
             self._refresh_or_clear_last_message_state(scope)
         return int(affected)
 
@@ -915,7 +910,6 @@ class SessionStore:
         )
         if affected:
             scope = SessionScope(session_type=session_type, session_id=int(session_id))
-            self._sync_message_registry(scope)
             self._refresh_or_clear_last_message_state(scope)
         return int(affected)
 
@@ -940,7 +934,6 @@ class SessionStore:
                 f"UPDATE {self._quoted_table_name(table_name)} SET is_deleted=1, deleted_at=CURRENT_TIMESTAMP WHERE is_deleted=0",
                 (),
             )
-            self._sync_message_registry(scope)
         database.execute(f"UPDATE {summary_table} SET is_active=0 WHERE {summary_key}=%s", (scope.session_id,))
         database.execute(
             f"""
@@ -1070,9 +1063,29 @@ class SessionStore:
                     quoted_text, tool_name, tool_args_json, model_name, created_at
                 ) VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """
-        row_id = database.insert(sql, row)
-        self._refresh_last_message_state(scope)
-        self._sync_message_registry(scope, display_name=display_name)
+        # DDL above must complete before BEGIN. The registry counts physical rows,
+        # including soft-deleted messages, as it did with COUNT(*).
+        state_table, state_key = self._state_table(scope)
+        with database.transaction() as cursor:
+            cursor.execute(sql, row)
+            row_id = int(cursor.lastrowid)
+            cursor.execute(
+                f"""INSERT INTO {state_table}({state_key}, last_message_id) VALUES(%s, %s)
+                    ON DUPLICATE KEY UPDATE last_message_id=GREATEST(
+                        COALESCE(last_message_id, 0), VALUES(last_message_id))""",
+                (scope.session_id, row_id),
+            )
+            cursor.execute(
+                """UPDATE bot_message_session_registry
+                   SET total_messages=total_messages+1,
+                       last_message_id=GREATEST(COALESCE(last_message_id, 0), %s),
+                       last_message_at=GREATEST(COALESCE(last_message_at, %s), %s),
+                       display_name=COALESCE(NULLIF(%s, ''), display_name)
+                   WHERE session_type=%s AND session_id=%s AND table_name=%s""",
+                (row_id, row[-1], row[-1], display_name, scope.session_type, scope.session_id, table_name),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("message registry changed during insert")
         return row_id
 
     def _build_user_message_row(
@@ -1251,40 +1264,13 @@ class SessionStore:
             created_at,
         )
 
-    def _refresh_last_message_state(self, scope: SessionScope) -> None:
-        state_table, state_key = self._state_table(scope)
-        last_message_id = self._get_last_message_id(scope)
-        if last_message_id is None:
-            return
-        current_state = self._get_summary_state_by_scope(scope)
-        database.execute(
-            f"""
-            INSERT INTO {state_table}({state_key}, last_message_id, last_summary_message_id, summary_version)
-            VALUES(%s, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE last_message_id=VALUES(last_message_id)
-            """,
-            (
-                scope.session_id,
-                last_message_id,
-                current_state.last_summary_message_id,
-                current_state.summary_version,
-            ),
-        )
-
     def _refresh_or_clear_last_message_state(self, scope: SessionScope) -> None:
         state_table, state_key = self._state_table(scope)
-        last_message_id = self._get_last_message_id(scope)
-        if last_message_id is None:
-            database.execute(
-                f"""
-                INSERT INTO {state_table}({state_key}, last_message_id)
-                VALUES(%s, NULL)
-                ON DUPLICATE KEY UPDATE last_message_id=VALUES(last_message_id)
-                """,
-                (scope.session_id,),
-            )
-            return
-        self._refresh_last_message_state(scope)
+        database.execute(
+            f"""INSERT INTO {state_table}({state_key}, last_message_id) VALUES(%s, %s)
+                ON DUPLICATE KEY UPDATE last_message_id=VALUES(last_message_id)""",
+            (scope.session_id, self._get_last_message_id(scope)),
+        )
 
     def _get_last_message_id(self, scope: SessionScope) -> int | None:
         table_name = self._message_table(scope)
@@ -1297,24 +1283,6 @@ class SessionStore:
         if not row or row.get("last_id") is None:
             return None
         return int(row["last_id"])
-
-    def _get_summary_state_by_scope(self, scope: SessionScope) -> SummaryState:
-        state_table, state_key = self._state_table(scope)
-        row = database.fetch_one(
-            f"""
-            SELECT summary_version, last_summary_message_id, summary_cooldown_until
-            FROM {state_table}
-            WHERE {state_key}=%s
-            """,
-            (scope.session_id,),
-        )
-        if not row:
-            return SummaryState()
-        return SummaryState(
-            summary_version=int(row.get("summary_version") or 0),
-            last_summary_message_id=int(row.get("last_summary_message_id") or 0),
-            cooldown_until=self._datetime_to_timestamp(row.get("summary_cooldown_until")),
-        )
 
     @staticmethod
     def _detect_message_type(content: str) -> str:
@@ -1412,20 +1380,12 @@ class SessionStore:
             table_name = self._safe_table_name(str(registry["table_name"]))
             if create:
                 self._ensure_dynamic_message_table(scope, table_name)
-                if display_name:
-                    self._sync_message_registry(scope, display_name=display_name)
             return table_name
         fallback_table_name = self._compose_message_table_name(scope)
-        if self._dynamic_table_exists(fallback_table_name):
-            if create:
-                self._ensure_dynamic_message_table(scope, fallback_table_name)
-                if display_name:
-                    self._sync_message_registry(scope, display_name=display_name, table_name=fallback_table_name)
-            return fallback_table_name
         if not create:
-            return None
+            return fallback_table_name if self._dynamic_table_exists(fallback_table_name) else None
         self._ensure_dynamic_message_table(scope, fallback_table_name)
-        self._sync_message_registry(scope, display_name=display_name, table_name=fallback_table_name)
+        self._register_message_table(scope, display_name=display_name, table_name=fallback_table_name)
         return fallback_table_name
 
     def _registry_row(self, scope: SessionScope) -> dict[str, Any] | None:
@@ -1522,16 +1482,11 @@ class SessionStore:
             self._ensure_table_columns_exist(safe_name)
             self._known_tables.add(safe_name)
 
-    def _sync_message_registry(
-        self,
-        scope: SessionScope,
-        *,
-        display_name: str | None = None,
-        table_name: str | None = None,
+    def _register_message_table(
+        self, scope: SessionScope, *, display_name: str | None, table_name: str,
     ) -> None:
-        table_name = table_name or self._message_table(scope, create=False)
-        if not table_name:
-            return
+        # Bootstrap an unregistered legacy table once. A concurrent registrar may
+        # already have started appending messages, so never overwrite its count.
         stats = database.fetch_one(
             f"""
             SELECT COUNT(*) AS total_messages, MAX(id) AS last_message_id, MAX(created_at) AS last_message_at
@@ -1539,19 +1494,13 @@ class SessionStore:
             """,
             (),
         ) or {}
-        existing = self._registry_row(scope) or {}
-        final_display_name = display_name or existing.get("display_name") or str(scope.session_id)
+        final_display_name = display_name or str(scope.session_id)
         database.execute(
             """
             INSERT INTO bot_message_session_registry(
                 session_type, session_id, table_name, display_name, total_messages, last_message_id, last_message_at
             ) VALUES(%s, %s, %s, %s, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE
-                table_name=VALUES(table_name),
-                display_name=COALESCE(VALUES(display_name), display_name),
-                total_messages=VALUES(total_messages),
-                last_message_id=VALUES(last_message_id),
-                last_message_at=VALUES(last_message_at)
+            ON DUPLICATE KEY UPDATE table_name=table_name
             """,
             (
                 scope.session_type,
