@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -38,6 +38,7 @@ from ..core.constants import (
     CFG_PROMPT_SUMMARY_SYSTEM,
 )
 from ..core.logging import get_logger
+from ..domain.models import GeneratedReply
 from ..infrastructure.image_cache_store import ImageCacheStore
 from ..infrastructure.runtime_config_store import RuntimeConfigStore
 from ..infrastructure.session_store import SessionStore
@@ -316,6 +317,17 @@ class AIService:
             logger.warning("所有摘要模型均不可用，本轮保留原摘要")
         return ""
 
+    async def record_message(
+        self, event: Event, msg: str, user_name: str, is_at_me: bool,
+    ) -> tuple[int, str]:
+        user_id = int(getattr(event, "user_id", 0) or 0)
+        identity = f"{user_name}|{user_id}" if self._is_group_event(event) and user_id else user_name
+        context = f"[{datetime.now():%Y-%m-%d %H:%M:%S}][{identity}]: {msg}"
+        row_id = await run_blocking(
+            self.session_store.append_user_message, event, context, is_at_bot=is_at_me,
+        )
+        return row_id, context
+
     async def process_message(
         self,
         event: Event,
@@ -323,27 +335,25 @@ class AIService:
         user_name: str,
         is_at_me: bool,
         is_poke: bool = False,
-        should_continue: Callable[[], bool] | None = None,
-    ) -> tuple[bool, str]:
+        should_continue: Callable[[], Awaitable[bool]] | None = None,
+        stored_message: tuple[int, str] | None = None,
+    ) -> GeneratedReply | None:
         is_private = self._is_private_event(event)
         direct_image_urls = self.parser.extract_image_urls(event)
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        if self._is_group_event(event):
-            user_id = int(getattr(event, "user_id", 0) or 0)
-            identity = f"{user_name}|{user_id}" if user_id > 0 else user_name
-            context_msg = f"[{timestamp}][{identity}]: {msg}"
-        else:
-            context_msg = f"[{timestamp}][{user_name}]: {msg}"
+        if stored_message is None:
+            stored_message = await self.record_message(event, msg, user_name, is_at_me)
+        user_message_row_id, context_msg = stored_message
+        if not user_message_row_id:
+            return None
         image_urls = self._merge_image_urls(
             direct_image_urls,
             self._extract_image_marker_urls(context_msg),
         )
         prepared_image_urls = await self._prepare_image_inputs(image_urls)
         context_msg = await self._describe_images_in_context(context_msg, skip_urls=image_urls)
-        user_message_row_id = self.session_store.append_user_message(event, context_msg, is_at_bot=is_at_me)
         context = await run_blocking(self.session_store.get_chat_context, event, user_message_row_id)
         if context is None:
-            return False, ""
+            return None
         history, summary = context
         await self.maybe_summarize_memory(event)
         use_model = (self.runtime_config_store.get_vision_model() if prepared_image_urls
@@ -438,9 +448,9 @@ class AIService:
                     )
 
             for _ in range(2):
-                if should_continue is not None and not should_continue():
+                if should_continue is not None and not await should_continue():
                     logger.info("会话触发已更新，放弃旧AI回复后续处理")
-                    return False, ""
+                    return None
                 if not allow_tools or not self._tools_available(active_model):
                     break
                 executed = await self._run_tool_calls(
@@ -477,9 +487,9 @@ class AIService:
                     )
 
             reply_content = self._extract_content(response.choices[0].message)
-            if should_continue is not None and not should_continue():
+            if should_continue is not None and not await should_continue():
                 logger.info("会话触发已更新，放弃旧AI回复写入和发送")
-                return False, ""
+                return None
             if not reply_content or self._is_orchestration_leak(reply_content):
                 retry_reason = (
                     InvalidModelResponseError("chat model leaked orchestration text")
@@ -498,9 +508,9 @@ class AIService:
                     allowed_tool_names=allowed_tool_names,
                 )
                 reply_content = self._extract_content(response.choices[0].message)
-                if should_continue is not None and not should_continue():
+                if should_continue is not None and not await should_continue():
                     logger.info("会话触发已更新，放弃旧AI回滚回复写入和发送")
-                    return False, ""
+                    return None
                 if not reply_content or self._is_orchestration_leak(reply_content):
                     request_messages.append(
                         {
@@ -524,16 +534,16 @@ class AIService:
                         request_excerpt=context_msg[:500],
                     )
                     reply_content = self._extract_content(fallback_response.choices[0].message)
-                    if should_continue is not None and not should_continue():
+                    if should_continue is not None and not await should_continue():
                         logger.info("会话触发已更新，放弃旧AI最终回复写入和发送")
-                        return False, ""
+                        return None
                     if not reply_content or self._is_orchestration_leak(reply_content):
                         logger.warning("模型回复仍包含异常编排内容，已放弃发送")
-                        return False, ""
+                        return None
 
             pseudo_tool_call = self._extract_pseudo_tool_call(reply_content) or self._extract_json_tool_call(reply_content)
             if pseudo_tool_call and not (allow_tools and self._tools_available(active_model)):
-                return False, ""
+                return None
             if pseudo_tool_call:
                 tool_name, params = pseudo_tool_call
                 if self._is_tool_allowed(tool_name, allowed_tool_names):
@@ -544,7 +554,8 @@ class AIService:
                     )
                 else:
                     tool_result = {"ok": False, "tool": tool_name, "error": "该工具当前未按需开放"}
-                self.session_store.append_tool_message(
+                await run_blocking(
+                    self.session_store.append_tool_message,
                     event,
                     tool_name=tool_name,
                     tool_args=params,
@@ -555,16 +566,11 @@ class AIService:
                 else:
                     reply_content = f"工具调用失败：{tool_result.get('error', 'unknown error')}"
 
-            if should_continue is not None and not should_continue():
+            if should_continue is not None and not await should_continue():
                 logger.info("会话触发已更新，放弃旧AI工具结果写入和发送")
-                return False, ""
-            self.session_store.append_assistant_message(
-                event,
-                reply_content,
-                model_name=active_model,
-            )
+                return None
             logger.info("本次AI回复完成: active_model=%s allow_tools=%s", active_model, allow_tools)
-            return True, reply_content
+            return GeneratedReply(reply_content, active_model)
         except Exception as exc:
             logger.error("AI处理失败: %s", exc)
             raise
@@ -587,12 +593,15 @@ class AIService:
             context_msg = f"[{timestamp}][{identity}]: /image {prompt}"
         else:
             context_msg = f"[{timestamp}][{user_name}]: /image {prompt}"
-        user_message_row_id = self.session_store.append_user_message(
+        user_message_row_id = await run_blocking(
+            self.session_store.append_user_message,
             event,
             context_msg,
             is_at_bot=is_at_me,
         )
 
+        if not user_message_row_id:
+            return "", ""
         model = self.runtime_config_store.get_image_model().strip()
         if not model:
             raise ValueError("生图模型未配置")
@@ -605,7 +614,8 @@ class AIService:
             if not image_file:
                 raise EmptyModelResponseError("image model returned empty image")
             latency_ms = int((time.perf_counter() - started_at) * 1000)
-            self.session_store.log_ai_call(
+            await run_blocking(
+                self.session_store.log_ai_call,
                 event,
                 stage="image-generate",
                 model_name=model,
@@ -616,16 +626,12 @@ class AIService:
                 request_excerpt=prompt[:500],
                 message_row_id=user_message_row_id,
             )
-            self.session_store.append_assistant_message(
-                event,
-                f"[图片:AI生成] 提示词：{prompt}",
-                model_name=model,
-            )
             logger.info("生图完成: model=%s latency_ms=%s", model, latency_ms)
             return image_file, model
         except Exception as exc:
             latency_ms = int((time.perf_counter() - started_at) * 1000)
-            self.session_store.log_ai_call(
+            await run_blocking(
+                self.session_store.log_ai_call,
                 event,
                 stage="image-generate",
                 model_name=model,
@@ -756,7 +762,8 @@ class AIService:
                 max_retries=max_retries,
             )
             latency_ms = int((time.perf_counter() - started_at) * 1000)
-            self.session_store.log_ai_call(
+            await run_blocking(
+                self.session_store.log_ai_call,
                 event,
                 stage=stage,
                 model_name=model,
@@ -770,7 +777,8 @@ class AIService:
             return response
         except Exception as exc:
             latency_ms = int((time.perf_counter() - started_at) * 1000)
-            self.session_store.log_ai_call(
+            await run_blocking(
+                self.session_store.log_ai_call,
                 event,
                 stage=stage,
                 model_name=model,
@@ -1165,7 +1173,8 @@ class AIService:
             else:
                 result = {"ok": False, "tool": tool_call.function.name, "error": "该工具当前未按需开放"}
             logger.info("原生工具调用结果: %s", json.dumps(result, ensure_ascii=False))
-            self.session_store.append_tool_message(
+            await run_blocking(
+                self.session_store.append_tool_message,
                 event,
                 tool_name=tool_call.function.name,
                 tool_args=tool_args,

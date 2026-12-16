@@ -16,8 +16,9 @@ from openai import APIStatusError
 from xiaomiao_bot.adapters.onebot import MessageParser
 from xiaomiao_bot.application import scheduled_task_service as scheduler
 from xiaomiao_bot.application.ai_service import AIService
+from xiaomiao_bot.application.chat_service import ChatService
 from xiaomiao_bot.application.delivery import MissingReceipt, deliver_reply
-from xiaomiao_bot.domain.models import SummaryState
+from xiaomiao_bot.domain.models import GeneratedReply, SummaryState
 from xiaomiao_bot.infrastructure.runtime_config_store import RuntimeConfigStore
 from xiaomiao_bot.infrastructure.session_store import SessionStore
 
@@ -30,6 +31,7 @@ def api_error(message, status=400):
 def make_ai():
     store = Mock(spec=SessionStore)
     store.get_scope = SessionStore.get_scope
+    store.chat_settings.return_value = False, True, 100
     store.append_user_message.side_effect = lambda event, *args, **kwargs: event.message_id
     store.get_chat_context.return_value = ([], "memory")
     runtime = Mock()
@@ -107,6 +109,58 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         parsed = await MessageParser().parse_message(bot, event)
         self.assertIn("answer", parsed)
         bot.get_msg.assert_not_awaited()
+
+    async def test_group_debounce_and_confirmed_history(self):
+        ai = make_ai()
+        store = ai.session_store
+        calls = []
+
+        async def complete(*args, **kwargs):
+            calls.append(kwargs["message_row_id"])
+            return Obj(choices=[Obj(message=Obj(content="收到", tool_calls=[]))])
+
+        ai._create_completion_with_audit = complete
+        commands = Mock()
+        commands.parse_command.return_value = (None, None)
+        service = ChatService(ai.parser, store, commands, ai)
+        bot = Obj(
+            self_id="99", send=AsyncMock(side_effect=[{"message_id": 101}, {"message_id": 102}])
+        )
+        events = [
+            Obj(
+                user_id=user,
+                group_id=123,
+                message_id=i,
+                is_tome=lambda: True,
+                message=Message(f"hi {i}"),
+                reply=None,
+            )
+            for i, user in [(1, 11), (2, 22), (3, 11)]
+        ]
+        await asyncio.gather(*(service.handle_event(bot, e) for e in events))
+        self.assertEqual(store.append_user_message.call_count, 3)
+        self.assertCountEqual(calls, [2, 3])
+        self.assertEqual(bot.send.await_count, 2)
+        self.assertEqual(store.append_assistant_message.call_count, 2)
+        self.assertFalse(service._session_latest_tokens)
+
+    async def test_deleted_trigger_does_not_reach_model(self):
+        ai = make_ai()
+        ai.session_store.get_chat_context.return_value = None
+        ai._create_completion_with_audit = AsyncMock()
+        event = Obj(user_id=1, message_id=15, message=[])
+        self.assertIsNone(await ai.process_message(event, "prompt", "user", True))
+        ai._create_completion_with_audit.assert_not_awaited()
+
+    async def test_generation_alone_does_not_write_history(self):
+        ai = make_ai()
+        ai._create_completion_with_audit = AsyncMock(
+            return_value=Obj(choices=[Obj(message=Obj(content="ok"))])
+        )
+        event = Obj(user_id=1, message_id=15, message=[])
+        reply = await ai.process_message(event, "prompt", "user", True)
+        self.assertEqual(reply, GeneratedReply("ok", "mock"))
+        ai.session_store.append_assistant_message.assert_not_called()
 
 
 class ModelTests(unittest.IsolatedAsyncioTestCase):

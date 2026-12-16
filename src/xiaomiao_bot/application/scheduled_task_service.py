@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from apscheduler.events import EVENT_JOB_MISSED
@@ -18,9 +19,9 @@ from ..adapters.onebot import build_text_messages
 from ..application.ai_service import AIService
 from ..core.config import settings
 from ..core.logging import get_logger
-from ..core.message_delivery_stats import build_message_delivery_stats
 from ..infrastructure.database import database, dumps_json, loads_json
 from ..infrastructure.image_cache_store import ImageCacheStore
+from .delivery import deliver_reply
 
 logger = get_logger("定时任务")
 _IMAGE_CACHE_CLEANUP_JOB_ID = "system_image_cache_cleanup"
@@ -41,7 +42,7 @@ class _ScheduledTaskEvent:
         task_name: str,
         display_name: str | None = None,
     ) -> None:
-        self.message_id = int(datetime.now().timestamp() * 1000)
+        self.message_id = f"task-{uuid4().hex}"
         self.message = []
         self.reply = None
         self.sender = _ScheduledSender(nickname=task_name, card=task_name)
@@ -394,93 +395,7 @@ class ScheduledTaskService:
             bot = get_bot()
             target_ids = task["target_ids"]
             for target_id in target_ids:
-                prompt = task["message_content"]
-                if task["target_type"] == "group":
-                    display_name = self._lookup_display_name("group", int(target_id))
-                    event = _ScheduledTaskEvent(
-                        session_type="group",
-                        session_id=int(target_id),
-                        task_name=task["name"],
-                        display_name=display_name,
-                    )
-                    should_reply, reply_content = await self.ai_service.process_message(
-                        event,
-                        prompt,
-                        task["name"],
-                        True,
-                    )
-                    if not should_reply or not reply_content:
-                        raise RuntimeError(f"任务 {task['name']} 未生成群聊回复")
-                    messages = build_text_messages(
-                        reply_content,
-                        max_chars=settings.qq_message_chunk_chars,
-                        parse_at=True,
-                    )
-                    stats = build_message_delivery_stats(messages)
-                    logger.info(
-                        "定时任务群消息发送: task_id=%s target=%s chunks=%s total_chars=%s max_chunk_chars=%s",
-                        task_id,
-                        target_id,
-                        stats.chunk_count,
-                        stats.total_chars,
-                        stats.max_chunk_chars,
-                    )
-                    for index, message in enumerate(messages, start=1):
-                        try:
-                            await bot.send_group_msg(group_id=int(target_id), message=message)
-                        except Exception as exc:
-                            logger.error(
-                                "定时任务群消息发送失败: task_id=%s target=%s chunk=%s/%s error=%s",
-                                task_id,
-                                target_id,
-                                index,
-                                stats.chunk_count,
-                                exc,
-                            )
-                            raise
-                else:
-                    display_name = self._lookup_display_name("private", int(target_id))
-                    event = _ScheduledTaskEvent(
-                        session_type="private",
-                        session_id=int(target_id),
-                        task_name=task["name"],
-                        display_name=display_name,
-                    )
-                    should_reply, reply_content = await self.ai_service.process_message(
-                        event,
-                        prompt,
-                        task["name"],
-                        True,
-                    )
-                    if not should_reply or not reply_content:
-                        raise RuntimeError(f"任务 {task['name']} 未生成私聊回复")
-                    messages = build_text_messages(
-                        reply_content,
-                        max_chars=settings.qq_message_chunk_chars,
-                        parse_at=False,
-                    )
-                    stats = build_message_delivery_stats(messages)
-                    logger.info(
-                        "定时任务私聊消息发送: task_id=%s target=%s chunks=%s total_chars=%s max_chunk_chars=%s",
-                        task_id,
-                        target_id,
-                        stats.chunk_count,
-                        stats.total_chars,
-                        stats.max_chunk_chars,
-                    )
-                    for index, message in enumerate(messages, start=1):
-                        try:
-                            await bot.send_private_msg(user_id=int(target_id), message=message)
-                        except Exception as exc:
-                            logger.error(
-                                "定时任务私聊消息发送失败: task_id=%s target=%s chunk=%s/%s error=%s",
-                                task_id,
-                                target_id,
-                                index,
-                                stats.chunk_count,
-                                exc,
-                            )
-                            raise
+                await self._send_target(bot, task, int(target_id))
             success = True
         except Exception as exc:  # noqa: BLE001
             error_message = str(exc)
@@ -518,6 +433,26 @@ class ScheduledTaskService:
                 int(task_id),
             ),
         )
+
+    async def _send_target(self, bot: Any, task: dict[str, Any], target: int) -> None:
+        kind = task["target_type"]
+        event = _ScheduledTaskEvent(
+            session_type=kind, session_id=target, task_name=task["name"],
+            display_name=self._lookup_display_name(kind, target),
+        )
+        reply = await self.ai_service.process_message(event, task["message_content"], task["name"], True)
+        if not reply:
+            raise RuntimeError("未生成定时回复")
+        messages = build_text_messages(
+            reply.text, max_chars=settings.qq_message_chunk_chars, parse_at=kind == "group",
+        )
+
+        async def send(message):
+            if kind == "group":
+                return await bot.send_group_msg(group_id=target, message=message)
+            return await bot.send_private_msg(user_id=target, message=message)
+
+        await deliver_reply(self.ai_service.session_store, event, messages, reply.model, send)
 
     @staticmethod
     def _job_id(task_id: int) -> str:

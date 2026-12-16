@@ -29,6 +29,7 @@ from .admin_auth_service import AdminAuthService
 from .ai_service import AIService
 from .chat_export_service import ChatExportService
 from .command_service import CommandService
+from .delivery import deliver_reply
 
 logger = get_logger("聊天服务")
 _T = TypeVar("_T")
@@ -116,6 +117,7 @@ class ChatService:
         self.chat_export_service = chat_export_service or ChatExportService(session_store)
         self.admin_auth_service = admin_auth_service
         self._session_queue_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._ingest_locks: WeakValueDictionary[tuple[str, int], asyncio.Lock] = WeakValueDictionary()
         self._session_latest_tokens: dict[str, int] = {}
         self._session_token_counter = 0
         self._last_group_auto_reply_at: dict[int, datetime] = {}
@@ -126,14 +128,6 @@ class ChatService:
         self.loop_repeat_threshold = 2
         self.loop_cooldown_seconds = 180.0
         self._loop_tracking_max_keys = 512
-
-    def should_queue_event(self, bot: Bot, event: Event) -> bool:
-        """需要机器人主动回复的事件进入同会话等待队列。"""
-        if is_official_qq_bot(getattr(event, "user_id", 0)):
-            return False
-        if self._is_private_event(event):
-            return True
-        return self.parser.check_at_bot(bot, event)
 
     def should_queue_poke_event(self, bot: Bot, event: Event) -> bool:
         """拍机器人本体会触发回复，也需要与普通 @ 回复串行。"""
@@ -146,12 +140,6 @@ class ChatService:
             return False
         return int(getattr(event, "target_id", 0) or 0) == int(bot.self_id)
 
-    async def is_command_event(self, bot: Bot, event: Event) -> bool:
-        _ = bot
-        msg = await self.parser.parse_message(bot, event)
-        command_msg = self._strip_leading_bot_mention(msg)
-        return command_msg.startswith("/") and bool(command_msg[1:].split())
-
     async def run_in_session_queue(
         self,
         event: Event,
@@ -163,7 +151,8 @@ class ChatService:
     ) -> _T:
         scope = self.session_store.get_scope(event)
         queue_key = f"{scope.session_type}:{scope.session_id}"
-        # Debounce the same sender only.
+        # Debounce the same sender only. Replies still serialize across the group,
+        # including the actual QQ send and its database confirmation.
         sender_key = f"{queue_key}:{event.user_id}:{getattr(event, 'notice_type', 'chat')}"
         self._session_token_counter += 1
         token = self._session_token_counter
@@ -234,40 +223,49 @@ class ChatService:
         cmd, args = self.command_service.parse_command(command_msg)
         if cmd:
             if cmd in {"image", "img", "生图", "画图"}:
-                if self.session_store.is_sleeping(event) or not self.session_store.is_ai_enabled(event):
+                if not await self._should_continue_ai_reply(event):
                     logger.info("🔕 当前会话已关闭 AI 或处于睡眠状态，跳过生图命令")
                     return ChatHandleResult()
-                return await self._handle_image_command(event, args, user_name, is_at_me)
+                return await self.run_in_session_queue(
+                    event, lambda: self._handle_image_command(bot, event, args, user_name, is_at_me),
+                    coalesce=False,
+                )
             if cmd in {"export", "导出", "导出记录"}:
                 return await self._handle_export_command(bot, event, args)
             try:
-                reply = await self.command_service.execute(event, cmd, args)
+                reply = await self.run_in_session_queue(
+                    event, lambda: self.command_service.execute(event, cmd, args), coalesce=False,
+                )
                 if reply is not None:
                     return ChatHandleResult(should_finish=True, finish_text=reply)
             except FinishedException:
                 raise
 
-        if self.session_store.is_sleeping(event):
+        sleeping, enabled, rate = await run_blocking(self.session_store.chat_settings, event)
+        if sleeping:
             logger.info("😴 当前会话处于睡眠状态，跳过回复")
             return ChatHandleResult()
 
-        if not self.session_store.is_ai_enabled(event):
-            self._append_silent_user_message(event, msg, user_name, is_at_me)
+        scope = self.session_store.get_scope(event)
+        lock = self._ingest_locks.setdefault((scope.session_type, scope.session_id), asyncio.Lock())
+        async with lock:
+            stored = await self.ai_service.record_message(event, msg, user_name, is_at_me)
+        if not stored[0]:
+            return ChatHandleResult()
+        if not enabled:
             logger.info("🔕 当前会话已关闭 AI 对话，跳过回复")
             await self.ai_service.maybe_summarize_memory(event)
             return ChatHandleResult()
 
         decision = self._decide_reply(bot, event, msg, is_at_me)
         if not decision.should_reply:
-            self._append_silent_user_message(event, msg, user_name, is_at_me)
             logger.info("🤫 普通群聊未触发回复: reason=%s priority=%s", decision.reason, decision.priority)
             await self.ai_service.maybe_summarize_memory(event)
             return ChatHandleResult()
 
         if not is_at_me:
-            reply_rate = self.session_store.get_reply_rate(event, self.ai_service.get_default_reply_rate())
+            reply_rate = int(rate) if rate is not None else await run_blocking(self.ai_service.get_default_reply_rate)
             if reply_rate == 0 or random.randint(1, 100) > reply_rate:
-                self._append_silent_user_message(event, msg, user_name, is_at_me)
                 logger.info("🎲 未命中回复率，本次不回复，仅写入历史。reply_rate=%s%%", reply_rate)
                 await self.ai_service.maybe_summarize_memory(event)
                 return ChatHandleResult()
@@ -276,7 +274,6 @@ class ChatService:
         loop_signature = self._normalize_loop_signature(msg)
         if group_id > 0 and sender_id > 0:
             if self._is_group_user_loop_blocked(group_id, sender_id, loop_signature, time.monotonic()):
-                self._append_silent_user_message(event, msg, user_name, is_at_me)
                 logger.warning(
                     "🔁 检测到疑似循环对话，已熔断冷却: group_id=%s user_id=%s",
                     group_id,
@@ -285,31 +282,33 @@ class ChatService:
                 await self.ai_service.maybe_summarize_memory(event)
                 return ChatHandleResult()
 
-        should_reply, reply_content = await self.ai_service.process_message(
-            event,
-            msg,
-            user_name,
-            is_at_me,
-            should_continue=lambda: self._should_continue_ai_reply(event),
-        )
-        if should_reply and reply_content:
-            if self.session_store.is_sleeping(event) or not self.session_store.is_ai_enabled(event):
-                logger.info("🔕 AI 回复发送前会话已关闭或进入睡眠，取消发送")
+        async def respond() -> ChatHandleResult:
+            if not await self._should_continue_ai_reply(event):
                 return ChatHandleResult()
-            send_messages = [m for m in self._build_reply_messages(event, reply_content) if len(m) > 0]
-            if not send_messages:
-                logger.info("ℹ️ 回复内容过滤后为空，跳过发送")
-                return ChatHandleResult()
-            logger.info("✅ AI已生成回复，准备发送")
-            self._remember_group_auto_reply(event, is_at_me)
-            if group_id > 0 and sender_id > 0:
-                self._record_group_user_reply(group_id, sender_id, loop_signature, time.monotonic())
-            return ChatHandleResult(
-                should_send=True,
-                send_messages=send_messages,
+            reply = await self.ai_service.process_message(
+                event, msg, user_name, is_at_me, stored_message=stored,
+                should_continue=lambda: self._should_continue_ai_reply(event),
             )
-        logger.info("ℹ️ 本次未生成可发送回复")
-        return ChatHandleResult()
+            if not reply or not await self._should_continue_ai_reply(event):
+                return ChatHandleResult()
+            messages = [m for m in self._build_reply_messages(event, reply.text) if m]
+
+            def confirmed() -> None:
+                self._remember_group_auto_reply(event, is_at_me)
+                if group_id > 0 and sender_id > 0:
+                    self._record_group_user_reply(group_id, sender_id, loop_signature, time.monotonic())
+
+            if messages:
+                await deliver_reply(
+                    self.session_store, event, messages, reply.model,
+                    lambda message: bot.send(event=event, message=message), on_first_confirmed=confirmed,
+                )
+            return ChatHandleResult()
+
+        return await self.run_in_session_queue(
+            event, respond, coalesce=is_at_me or self._is_private_event(event),
+            stale_result_factory=ChatHandleResult,
+        )
 
     @staticmethod
     def _is_private_event(event: Event) -> bool:
@@ -362,14 +361,6 @@ class ChatService:
             return _ReplyDecision(False, "low_priority_roll", priority)
         return _ReplyDecision(True, "group_context_match", priority)
 
-    def _append_silent_user_message(self, event: Event, msg: str, user_name: str, is_at_me: bool) -> None:
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        if not self._is_private_event(event):
-            context_msg = f"[{timestamp}][{user_name}|{getattr(event, 'user_id', '')}]: {msg}"
-        else:
-            context_msg = f"[{timestamp}][{user_name}]: {msg}"
-        self.session_store.append_user_message(event, context_msg, is_at_bot=is_at_me)
-
     def _remember_group_auto_reply(self, event: Event, is_at_me: bool) -> None:
         if is_at_me or self._is_private_event(event):
             return
@@ -377,12 +368,11 @@ class ChatService:
         if group_id > 0:
             self._last_group_auto_reply_at[group_id] = datetime.now()
 
-    def _should_continue_ai_reply(self, event: Event) -> bool:
-        return (
-            self._current_queue_is_latest()
-            and not self.session_store.is_sleeping(event)
-            and self.session_store.is_ai_enabled(event)
-        )
+    async def _should_continue_ai_reply(self, event: Event) -> bool:
+        if not self._current_queue_is_latest():
+            return False
+        sleeping, enabled, _ = await run_blocking(self.session_store.chat_settings, event)
+        return self._current_queue_is_latest() and not sleeping and enabled
 
     @classmethod
     def _normalize_loop_signature(cls, msg: str) -> str:
@@ -532,24 +522,15 @@ class ChatService:
         else:
             context_msg = f"[{timestamp}][{actor_name}]: {poke_text}"
 
-        if self.session_store.is_sleeping(synthetic_event):
-            self.session_store.append_user_message(synthetic_event, context_msg, is_at_bot=False)
-            logger.info("😴 当前会话处于睡眠状态，忽略拍一拍触发回复")
+        sleeping, enabled, _ = await run_blocking(self.session_store.chat_settings, synthetic_event)
+        if sleeping or not enabled or target_id != int(bot.self_id):
+            await run_blocking(
+                self.session_store.append_user_message, synthetic_event, context_msg, is_at_bot=False,
+            )
             await self.ai_service.maybe_summarize_memory(synthetic_event)
             return ChatHandleResult()
 
-        if not self.session_store.is_ai_enabled(synthetic_event):
-            self.session_store.append_user_message(synthetic_event, context_msg, is_at_bot=False)
-            logger.info("🔕 当前会话已关闭 AI 对话，忽略拍一拍触发回复")
-            await self.ai_service.maybe_summarize_memory(synthetic_event)
-            return ChatHandleResult()
-
-        if target_id != int(bot.self_id):
-            self.session_store.append_user_message(synthetic_event, context_msg, is_at_bot=False)
-            await self.ai_service.maybe_summarize_memory(synthetic_event)
-            return ChatHandleResult()
-
-        should_reply, reply_content = await self.ai_service.process_message(
+        reply = await self.ai_service.process_message(
             synthetic_event,
             poke_text,
             actor_name,
@@ -557,20 +538,13 @@ class ChatService:
             is_poke=True,
             should_continue=lambda: self._should_continue_ai_reply(synthetic_event),
         )
-        if should_reply and reply_content:
-            if self.session_store.is_sleeping(synthetic_event) or not self.session_store.is_ai_enabled(
-                synthetic_event
-            ):
-                logger.info("🔕 拍一拍回复发送前会话已关闭或进入睡眠，取消发送")
-                return ChatHandleResult()
-            send_messages = [m for m in self._build_reply_messages(synthetic_event, reply_content) if len(m) > 0]
-            if not send_messages:
-                return ChatHandleResult()
-            logger.info("✅ 拍一拍触发了强制回复")
-            return ChatHandleResult(
-                should_send=True,
-                send_messages=send_messages,
-            )
+        if reply and await self._should_continue_ai_reply(synthetic_event):
+            messages = [m for m in self._build_reply_messages(synthetic_event, reply.text) if m]
+            if messages:
+                await deliver_reply(
+                    self.session_store, synthetic_event, messages, reply.model,
+                    lambda message: bot.send(event=event, message=message),
+                )
         return ChatHandleResult()
 
     def _build_reply_messages(self, event: Event, reply_content: str) -> list[Message]:
@@ -713,6 +687,7 @@ class ChatService:
 
     async def _handle_image_command(
         self,
+        bot: Bot,
         event: Event,
         args: str | None,
         user_name: str,
@@ -730,7 +705,7 @@ class ChatService:
                 finish_text="请在 /image 后面写提示词，例如：/image 一只坐在月亮上的白猫",
             )
         try:
-            image_file, _ = await self.ai_service.generate_image(
+            image_file, model = await self.ai_service.generate_image(
                 event,
                 prompt,
                 user_name,
@@ -742,10 +717,13 @@ class ChatService:
                 should_finish=True,
                 finish_text="生图失败了，请稍后再试或检查生图模型配置。",
             )
-        return ChatHandleResult(
-            should_send=True,
-            send_message=self._build_image_message(image_file),
-        )
+        if image_file and await self._should_continue_ai_reply(event):
+            await deliver_reply(
+                self.session_store, event, [self._build_image_message(image_file)], model,
+                lambda message: bot.send(event=event, message=message),
+                image_description=f"[图片:AI生成] 提示词：{prompt}",
+            )
+        return ChatHandleResult()
 
     @staticmethod
     def _build_image_message(image_file: str) -> Message:

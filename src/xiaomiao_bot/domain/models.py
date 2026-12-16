@@ -5,8 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from nonebot.adapters.onebot.v11 import Message
-
 
 @dataclass(slots=True)
 class SessionScope:
@@ -25,9 +23,12 @@ class SummaryState:
 class ChatHandleResult:
     should_finish: bool = False
     finish_text: str = ""
-    should_send: bool = False
-    send_message: Message | None = None
-    send_messages: list[Message] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GeneratedReply:
+    text: str
+    model: str
 
 
 HistoryItem = dict[str, Any]

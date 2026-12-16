@@ -41,6 +41,11 @@ class SessionStore:
             return SessionScope(session_type="group", session_id=int(getattr(event, "group_id")))
         return SessionScope(session_type="private", session_id=int(getattr(event, "user_id")))
 
+    def chat_settings(self, event: Event) -> tuple[bool, bool, int | None]:
+        row = self._get_config_row(self.get_scope(event)) or {}
+        ai = row.get("enable_ai")
+        return bool(row.get("is_sleeping")), ai is None or bool(ai), row.get("reply_rate")
+
     def is_sleeping(self, event: Event) -> bool:
         row = self._get_config_row(self.get_scope(event))
         return bool(row and row.get("is_sleeping"))
