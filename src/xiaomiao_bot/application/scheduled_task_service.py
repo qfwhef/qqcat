@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from apscheduler.events import EVENT_JOB_MISSED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
@@ -65,6 +66,7 @@ class ScheduledTaskService:
         self.image_cache_store = image_cache_store or ai_service.image_cache_store
         self.timezone = ZoneInfo("Asia/Shanghai")
         self.scheduler = AsyncIOScheduler(timezone=self.timezone)
+        self.scheduler.add_listener(self._on_job_missed, EVENT_JOB_MISSED)
         self._started = False
         self._ensure_table()
 
@@ -327,10 +329,25 @@ class ScheduledTaskService:
         if self.scheduler.get_job(job_id):
             self.scheduler.remove_job(job_id)
 
+    def _on_job_missed(self, event: Any) -> None:
+        if event.job_id.startswith("scheduled_task:"):
+            self._mark_expired(int(event.job_id.split(":")[1]), event.scheduled_run_time)
+
+    def _mark_expired(self, task_id: int, run_at: datetime) -> None:
+        database.execute(
+            """UPDATE bot_scheduled_task SET status='paused', next_run_at=NULL,
+                   last_run_status='missed', last_error='已错过执行时间，未补发'
+               WHERE id=%s AND schedule_type='once' AND status='active' AND run_at=%s""",
+            (task_id, run_at.astimezone(self.timezone).replace(tzinfo=None)),
+        )
+
     def _schedule_row(self, row: dict[str, Any]) -> None:
         task_id = int(row["id"])
         trigger = self._build_trigger(row)
         self._remove_job(task_id)
+        if row["schedule_type"] == "once" and trigger.run_date <= datetime.now(self.timezone):
+            self._mark_expired(task_id, trigger.run_date)
+            return
         job = self.scheduler.add_job(
             self._execute_task,
             trigger=trigger,
@@ -474,6 +491,7 @@ class ScheduledTaskService:
         if job is not None:
             next_run_at = self._resolve_job_next_run_time(job)
         if task["schedule_type"] == "once":
+            next_run_at = None
             new_status = "completed" if success else "paused"
             if job is not None:
                 self.scheduler.remove_job(self._job_id(task_id))
@@ -574,6 +592,8 @@ class ScheduledTaskService:
         interval_seconds = payload.get("interval_seconds")
         if schedule_type == "once" and run_at is None:
             raise ValueError("一次性任务必须提供 run_at")
+        if schedule_type == "once" and status == "active" and run_at <= datetime.now(self.timezone):
+            raise ValueError("一次性任务的运行时间必须晚于当前时间")
         if schedule_type == "interval":
             if interval_seconds is None or int(interval_seconds) <= 0:
                 raise ValueError("间隔任务必须提供大于 0 的 interval_seconds")

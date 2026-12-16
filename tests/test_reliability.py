@@ -3,8 +3,10 @@
 import asyncio
 import time
 import unittest
+from datetime import datetime, timedelta
 from types import SimpleNamespace as Obj
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
+from zoneinfo import ZoneInfo
 
 import httpx
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
@@ -12,6 +14,7 @@ from nonebot.adapters.onebot.v11.exception import ActionFailed
 from openai import APIStatusError
 
 from xiaomiao_bot.adapters.onebot import MessageParser
+from xiaomiao_bot.application import scheduled_task_service as scheduler
 from xiaomiao_bot.application.ai_service import AIService
 from xiaomiao_bot.application.delivery import MissingReceipt, deliver_reply
 from xiaomiao_bot.domain.models import SummaryState
@@ -185,3 +188,29 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         store.set("enable_tools", False)
         self.assertFalse(store.get_bool("enable_tools", True))
         self.assertEqual(store._read_runtime_row.call_count, 2)
+
+
+class SchedulerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.service = scheduler.ScheduledTaskService.__new__(scheduler.ScheduledTaskService)
+        self.service.timezone = ZoneInfo("Asia/Shanghai")
+        self.service.scheduler = Mock()
+        self.service.scheduler.get_job.return_value = None
+
+    @patch.object(scheduler, "database")
+    def test_expired_job_is_not_replayed(self, db):
+        past = datetime.now(self.service.timezone) - timedelta(hours=1)
+        row = dict(
+            id=1,
+            name="expired",
+            schedule_type="once",
+            run_at=past,
+            target_type="group",
+            target_ids=[1],
+            message_content="msg",
+        )
+        with self.assertRaisesRegex(ValueError, "时间必须晚于"):
+            self.service._validate_payload(row)
+        self.service._schedule_row(row)
+        self.service.scheduler.add_job.assert_not_called()
+        self.assertIn("missed", db.execute.call_args.args[0])
