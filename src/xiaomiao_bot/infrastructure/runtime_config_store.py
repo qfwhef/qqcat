@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from threading import RLock
 from typing import Any
 
 from ..application.prompt_defaults import (
@@ -146,6 +148,11 @@ class RuntimeConfigStore:
         CFG_PROMPT_LOGIC_GROUP: DEFAULT_PROMPT_LOGIC_GROUP,
         CFG_PROMPT_SUMMARY_SYSTEM: DEFAULT_PROMPT_SUMMARY_SYSTEM,
     }
+
+    def __init__(self) -> None:
+        self._row_lock = RLock()
+        self._row_expires = 0.0
+        self._active_row: dict[str, Any] | None = None
 
     def get(self, key: str, fallback: Any = None) -> Any:
         if key in RUNTIME_COLUMN_MAP:
@@ -363,6 +370,14 @@ class RuntimeConfigStore:
         return self.DEFAULTS.get(key)
 
     def _get_active_runtime_row(self) -> dict[str, Any] | None:
+        # Share adjacent reads. Local admin updates invalidate immediately.
+        with self._row_lock:
+            if time.monotonic() >= self._row_expires:
+                self._active_row = self._read_runtime_row()
+                self._row_expires = time.monotonic() + 0.5
+            return self._active_row
+
+    def _read_runtime_row(self) -> dict[str, Any] | None:
         self._ensure_runtime_columns()
         return database.fetch_one(
             """
@@ -376,8 +391,12 @@ class RuntimeConfigStore:
         )
 
     def _upsert_runtime_row(self, updates: dict[str, Any]) -> None:
-        self._ensure_runtime_columns()
-        row = self._get_active_runtime_row()
+        with self._row_lock:
+            self._row_expires = 0.0
+            self._write_runtime_row(updates)
+
+    def _write_runtime_row(self, updates: dict[str, Any]) -> None:
+        row = self._read_runtime_row()
         if row:
             assignments = ", ".join(f"{column}=%s" for column in updates)
             params = tuple(self._normalize_runtime_value(column, value) for column, value in updates.items()) + (
