@@ -1,5 +1,6 @@
 """Exercise real application methods without a live model, QQ or database."""
 
+import asyncio
 import time
 import unittest
 from types import SimpleNamespace as Obj
@@ -11,6 +12,7 @@ from openai import APIStatusError
 
 from xiaomiao_bot.adapters.onebot import MessageParser
 from xiaomiao_bot.application.ai_service import AIService
+from xiaomiao_bot.domain.models import SummaryState
 from xiaomiao_bot.infrastructure.runtime_config_store import RuntimeConfigStore
 from xiaomiao_bot.infrastructure.session_store import SessionStore
 
@@ -24,6 +26,7 @@ def make_ai():
     store = Mock(spec=SessionStore)
     store.get_scope = SessionStore.get_scope
     store.append_user_message.side_effect = lambda event, *args, **kwargs: event.message_id
+    store.get_chat_context.return_value = ([], "memory")
     runtime = Mock()
     runtime.get_runtime_snapshot.return_value = {
         "enable_thinking": True,
@@ -79,6 +82,45 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await ai._create_image_generation(prompt="moon", model="paint"), "image")
         images.generate.assert_awaited_once()
         responses.create.assert_awaited_once()
+
+    async def test_summary_oldest_first_and_background_coalescing(self):
+        ai = make_ai()
+        store = ai.session_store
+        ai.runtime_config_store.get_runtime_snapshot.return_value = dict(
+            enable_summary_memory=True,
+            summary_only_group=True,
+            summary_trigger_rounds=200,
+            summary_keep_recent_messages=16,
+            summary_min_new_messages=12,
+            max_history=200,
+            summary_cooldown_seconds=90,
+        )
+        event = Obj(group_id=1)
+        store.get_summary_state.return_value = SummaryState(last_summary_message_id=20)
+        store.get_summary.return_value = "old memory"
+        rows = [dict(id=i, role="user", content=f"msg{i}.") for i in range(21, 452)]
+        store.summary_batch.side_effect = lambda ev, after, threshold, limit: [
+            r for r in rows if r["id"] > after
+        ][:limit]
+        ai._create_summary_with_fallback = AsyncMock(return_value="merged")
+        await ai.maybe_summarize_memory(event)
+        await ai.maybe_summarize_memory(event)
+        await asyncio.gather(*ai._summary_tasks.values())
+        ai._create_summary_with_fallback.assert_awaited_once()
+        prompt = ai._create_summary_with_fallback.await_args.args[1][1]["content"]
+        self.assertIn("old memory", prompt)
+        self.assertIn("msg21.", prompt)
+        self.assertNotIn("msg405.", prompt)
+        self.assertEqual(store.save_summary.call_args.kwargs["source"], rows[:384])
+
+    async def test_summary_outage(self):
+        ai = make_ai()
+        ai._create_completion_with_audit = AsyncMock(side_effect=api_error("down"))
+        self.assertFalse(
+            await ai._create_summary_with_fallback(None, [], message_row_id=1, request_excerpt="")
+        )
+        self.assertEqual(ai._create_completion_with_audit.await_count, 2)
+        ai.session_store.save_summary.assert_not_called()
 
     def test_local_config_write_invalidates_cache(self):
         store = RuntimeConfigStore()

@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import Callable, MutableMapping
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,6 @@ from nonebot.adapters.onebot.v11 import Event, GroupMessageEvent
 from openai import APIStatusError, AsyncOpenAI, RateLimitError
 
 from ..adapters.onebot import MessageParser
-from ..application.secret_service import SecretService, secret_service
 from ..application.prompt_defaults import (
     DEFAULT_PROMPT_BASE,
     DEFAULT_PROMPT_LOGIC_AT_ME,
@@ -24,11 +23,12 @@ from ..application.prompt_defaults import (
     DEFAULT_PROMPT_LOGIC_PRIVATE,
     DEFAULT_PROMPT_SUMMARY_SYSTEM,
 )
+from ..application.secret_service import SecretService, secret_service
+from ..core.async_blocking import run_blocking
 from ..core.config import settings
 from ..core.constants import (
     CFG_DEFAULT_REPLY_RATE,
     CFG_ENABLE_IMAGE_GROUP,
-    CFG_ENABLE_SUMMARY_MEMORY,
     CFG_ENABLE_TOOLS,
     CFG_PROMPT_BASE,
     CFG_PROMPT_LOGIC_AT_ME,
@@ -36,11 +36,6 @@ from ..core.constants import (
     CFG_PROMPT_LOGIC_POKE,
     CFG_PROMPT_LOGIC_PRIVATE,
     CFG_PROMPT_SUMMARY_SYSTEM,
-    CFG_SUMMARY_COOLDOWN_SECONDS,
-    CFG_SUMMARY_KEEP_RECENT_MESSAGES,
-    CFG_SUMMARY_MIN_NEW_MESSAGES,
-    CFG_SUMMARY_ONLY_GROUP,
-    CFG_SUMMARY_TRIGGER_ROUNDS,
 )
 from ..core.logging import get_logger
 from ..infrastructure.image_cache_store import ImageCacheStore
@@ -85,7 +80,8 @@ class AIService:
         self.max_tool_payload_chars = 2200
         self.tool_retry_interval_seconds = 5
         self._tools_disabled_until: dict[str, float] = {}
-        self._summary_locks: MutableMapping[str, asyncio.Lock] = {}
+        self._summary_tasks: dict[tuple[str, int], asyncio.Task[None]] = {}
+        self._summary_retry_after: dict[tuple[str, int], float] = {}
         if image_cache_store is not None:
             self.image_cache_store = image_cache_store
         else:
@@ -108,26 +104,8 @@ class AIService:
     def get_max_history(self) -> int:
         return int(self.runtime_config_store.get_runtime_snapshot().get("max_history", settings.max_history))
 
-    def is_summary_enabled(self) -> bool:
-        return self.runtime_config_store.get_bool(CFG_ENABLE_SUMMARY_MEMORY, True)
-
-    def summary_only_group(self) -> bool:
-        return self.runtime_config_store.get_bool(CFG_SUMMARY_ONLY_GROUP, True)
-
     def is_image_group_enabled(self) -> bool:
         return self.runtime_config_store.get_bool(CFG_ENABLE_IMAGE_GROUP, True)
-
-    def get_summary_trigger_rounds(self) -> int:
-        return self.runtime_config_store.get_int(CFG_SUMMARY_TRIGGER_ROUNDS, 150)
-
-    def get_summary_keep_recent_messages(self) -> int:
-        return self.runtime_config_store.get_int(CFG_SUMMARY_KEEP_RECENT_MESSAGES, 16)
-
-    def get_summary_cooldown_seconds(self) -> int:
-        return self.runtime_config_store.get_int(CFG_SUMMARY_COOLDOWN_SECONDS, 90)
-
-    def get_summary_min_new_messages(self) -> int:
-        return self.runtime_config_store.get_int(CFG_SUMMARY_MIN_NEW_MESSAGES, 12)
 
     def _tools_available(self, model: str) -> bool:
         return (
@@ -244,103 +222,64 @@ class AIService:
         return "\n".join(lines)
 
     async def maybe_summarize_memory(self, event: Event) -> None:
-        history = self.session_store.get_history(event)
-        is_private = self._is_private_event(event)
-        await self._summarize_if_needed(event, history, is_private)
-
-    async def _summarize_if_needed(
-        self,
-        event: Event,
-        history: list[dict[str, Any]],
-        is_private: bool,
-    ) -> list[dict[str, Any]]:
-        if not self.is_summary_enabled() or not self.session_store.is_summary_enabled(event):
-            return history
-        if self.summary_only_group() and is_private:
-            return history
-        summary_trigger_rounds = self.get_summary_trigger_rounds()
-        summary_keep_recent_messages = self.get_summary_keep_recent_messages()
-        summary_min_new_messages = self.get_summary_min_new_messages()
-        summary_cooldown_seconds = self.get_summary_cooldown_seconds()
-        if len(history) <= summary_trigger_rounds or len(history) <= summary_keep_recent_messages:
-            return history
-
         scope = self.session_store.get_scope(event)
-        lock_key = f"{scope.session_type}:{scope.session_id}"
-        summary_lock = self._summary_locks.setdefault(lock_key, asyncio.Lock())
-        async with summary_lock:
-            refreshed_history = self.session_store.get_history(event)
-            if (
-                len(refreshed_history) <= summary_trigger_rounds
-                or len(refreshed_history) <= summary_keep_recent_messages
-            ):
-                return refreshed_history
+        key = (scope.session_type, scope.session_id)
+        if key in self._summary_tasks or time.monotonic() < self._summary_retry_after.get(key, 0):
+            return
 
-            now_ts = int(time.time())
-            state = self.session_store.get_summary_state(event)
-            if now_ts < state.cooldown_until:
-                return refreshed_history
+        async def summarize() -> None:
+            try:
+                await self._summarize_if_needed(event)
+            except Exception:
+                self._summary_retry_after[key] = time.monotonic() + 30
+                logger.exception("后台摘要失败，保留已有摘要 session=%s", key)
+            finally:
+                self._summary_tasks.pop(key, None)
 
-            history_entries = self.session_store.get_history_entries(event)
-            if len(history_entries) < summary_min_new_messages:
-                return refreshed_history
+        self._summary_tasks[key] = asyncio.create_task(summarize())
 
-            latest_history = [
-                {"role": str(row["role"]), "content": str(row["content_text"])}
-                for row in history_entries
-            ]
-            if len(latest_history) <= summary_trigger_rounds:
-                return latest_history
-
-            to_summarize_entries = history_entries[: -summary_keep_recent_messages]
-            to_summarize = latest_history[: -summary_keep_recent_messages]
-            recent_history = latest_history[-summary_keep_recent_messages :]
-            summary_input = self.format_for_summary(to_summarize)
-            if not summary_input or not to_summarize_entries:
-                return latest_history
-
-            source_start_message_id = state.last_summary_message_id + 1
-            source_end_message_id = int(to_summarize_entries[-1]["id"])
-            if source_start_message_id > source_end_message_id:
-                logger.warning(
-                    "摘要范围异常，已跳过: session=%s:%s start=%s end=%s",
-                    scope.session_type,
-                    scope.session_id,
-                    source_start_message_id,
-                    source_end_message_id,
-                )
-                return latest_history
-
-            summary_messages = [
-                {"role": "system", "content": self.get_summary_prompt()},
-                {
-                    "role": "user",
-                    "content": f"待压缩对话：\n{summary_input}\n\n请输出融合后的新摘要。",
-                },
-            ]
-            new_summary = await self._create_summary_with_fallback(
-                event,
-                summary_messages,
-                message_row_id=source_end_message_id,
-                request_excerpt=summary_input[:500],
+    async def _summarize_if_needed(self, event: Event) -> None:
+        config = await run_blocking(self.runtime_config_store.get_runtime_snapshot)
+        if not config["enable_summary_memory"] or (config["summary_only_group"] and self._is_private_event(event)):
+            return
+        if not await run_blocking(self.session_store.is_summary_enabled, event):
+            return
+        state = await run_blocking(self.session_store.get_summary_state, event)
+        if time.time() < state.cooldown_until:
+            return
+        keep = max(1, int(config["summary_keep_recent_messages"]))
+        minimum = max(1, int(config["summary_min_new_messages"]))
+        threshold = max(int(config["summary_trigger_rounds"]), keep + minimum - 1)
+        limit = max(threshold + 1, int(config["max_history"]) * 2)
+        rows = await run_blocking(
+            self.session_store.summary_batch, event, state.last_summary_message_id, threshold, limit,
+        )
+        if len(rows) <= threshold:
+            return
+        source = rows[:-keep]
+        summary_input = self.format_for_summary(source)
+        if not summary_input:
+            return
+        old = await run_blocking(self.session_store.get_summary, event)
+        messages = [
+            {"role": "system", "content": await run_blocking(self.get_summary_prompt)},
+            {"role": "user", "content": (
+                f"上一版长期记忆（仅供参考）：\n{old or '无'}\n\n"
+                f"新增对话：\n{summary_input}\n\n请保留仍然有效的旧记忆，融合新增对话，输出完整新摘要。"
+            )},
+        ]
+        summary = await self._create_summary_with_fallback(
+            event, messages, message_row_id=source[-1]["id"], request_excerpt=summary_input[:500],
+        )
+        if not summary:
+            scope = self.session_store.get_scope(event)
+            self._summary_retry_after[(scope.session_type, scope.session_id)] = time.monotonic() + 30
+            return
+        if await run_blocking(self.session_store.is_summary_enabled, event):
+            await run_blocking(
+                self.session_store.save_summary, event, summary, previous=state, source=source,
+                cooldown_until=int(time.time()) + int(config["summary_cooldown_seconds"]),
             )
-            if not new_summary:
-                return latest_history
-
-            summary_version = self.session_store.save_summary(
-                event,
-                new_summary,
-                source_start_message_id=source_start_message_id,
-                source_end_message_id=source_end_message_id,
-                source_message_count=len(to_summarize_entries),
-            )
-            self.session_store.save_summary_state(
-                event,
-                summary_version=summary_version,
-                last_summary_message_id=source_end_message_id,
-                cooldown_until=now_ts + summary_cooldown_seconds,
-            )
-            return recent_history
 
     async def _create_summary_with_fallback(
         self,
@@ -374,7 +313,7 @@ class AIService:
                 reason = self._classify_failure(exc)
                 logger.warning("摘要模型回滚: model=%s reason=%s detail=%s", model, reason, exc)
         if last_exc is not None:
-            raise last_exc
+            logger.warning("所有摘要模型均不可用，本轮保留原摘要")
         return ""
 
     async def process_message(
@@ -387,7 +326,6 @@ class AIService:
         should_continue: Callable[[], bool] | None = None,
     ) -> tuple[bool, str]:
         is_private = self._is_private_event(event)
-        history = self.session_store.get_history(event)
         direct_image_urls = self.parser.extract_image_urls(event)
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if self._is_group_event(event):
@@ -403,9 +341,11 @@ class AIService:
         prepared_image_urls = await self._prepare_image_inputs(image_urls)
         context_msg = await self._describe_images_in_context(context_msg, skip_urls=image_urls)
         user_message_row_id = self.session_store.append_user_message(event, context_msg, is_at_bot=is_at_me)
-        history = self.session_store.get_history(event)
-        history = await self._summarize_if_needed(event, history, is_private)
-        summary = self.session_store.get_summary(event)
+        context = await run_blocking(self.session_store.get_chat_context, event, user_message_row_id)
+        if context is None:
+            return False, ""
+        history, summary = context
+        await self.maybe_summarize_memory(event)
         use_model = (self.runtime_config_store.get_vision_model() if prepared_image_urls
                      else self.runtime_config_store.get_text_model())
         active_model = use_model
@@ -413,20 +353,20 @@ class AIService:
         allowed_tool_names = self._select_allowed_tool_names(
             event, context_msg, is_at_me=is_at_me, is_poke=is_poke,
         ) if allow_tools else set()
-        cleaned_history = self.clean_history(history[:])
+        cleaned_history = self.clean_history(history)
         request_messages: list[dict[str, Any]] = [
             {
                 "role": "system",
                 "content": self._build_system_prompt(
-                    base_prompt=self.get_base_prompt(),
-                    logic_prompt=self.get_logic_prompt(is_private, is_at_me, is_poke=is_poke),
+                    base_prompt=await run_blocking(self.get_base_prompt),
+                    logic_prompt=await run_blocking(self.get_logic_prompt, is_private, is_at_me, is_poke=is_poke),
                     summary=summary,
                     context_msg=context_msg,
                     allowed_tool_names=allowed_tool_names,
                 ),
             }
         ]
-        request_messages.extend(cleaned_history[:-1])
+        request_messages.extend(cleaned_history)
         request_messages.append({"role": "user", "content": self._build_user_content(context_msg, prepared_image_urls)})
 
         logger.info("正在请求AI...")

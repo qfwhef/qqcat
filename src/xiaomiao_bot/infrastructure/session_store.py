@@ -293,78 +293,104 @@ class SessionStore:
         )
         return str(row["summary_text"]).strip() if row else ""
 
-    def save_summary(
-        self,
-        event: Event,
-        summary: str,
-        *,
-        source_start_message_id: int | None,
-        source_end_message_id: int,
-        source_message_count: int,
-        created_by_model: str | None = None,
-    ) -> int:
+    def get_chat_context(self, event: Event, current_id: int) -> tuple[list[HistoryItem], str] | None:
+        """Read the cursor, its matching summary and the conversation in one snapshot."""
         scope = self.get_scope(event)
-        summary_table, summary_key = self._summary_table(scope)
-        state = self.get_summary_state(event)
-        version_row = database.fetch_one(
-            f"SELECT MAX(summary_version) AS max_version FROM {summary_table} WHERE {summary_key}=%s",
-            (scope.session_id,),
-        )
-        max_version = int((version_row or {}).get("max_version") or 0)
-        version = max(int(state.summary_version or 0), max_version) + 1
-        database.execute(
-            f"UPDATE {summary_table} SET is_active=0 WHERE {summary_key}=%s",
-            (scope.session_id,),
-        )
-        if scope.session_type == "group":
-            database.execute(
-                """
-                INSERT INTO bot_group_summary(
-                    group_id, group_name, summary_version, summary_text, summary_json,
-                    source_start_message_id, source_end_message_id, source_message_count,
-                    created_by_model, is_active
-                ) VALUES(%s, %s, %s, %s, NULL, %s, %s, %s, %s, 1)
-                """,
-                (
-                    scope.session_id,
-                    self._get_group_name(event),
-                    version,
-                    summary,
-                    source_start_message_id,
-                    source_end_message_id,
-                    int(source_message_count),
-                    created_by_model,
-                ),
+        table = self._message_table(scope)
+        if not table:
+            return None
+        summary, key = self._summary_table(scope)
+        state, state_key = self._state_table(scope)
+        limit = max(1, int(runtime_config_store.get_runtime_snapshot()["max_history"]) * 2)
+        with database.transaction() as cursor:
+            cursor.execute(
+                f"""SELECT s.last_summary_message_id, m.summary_text FROM {state} s
+                    LEFT JOIN {summary} m ON m.{key}=s.{state_key} AND m.is_active=1
+                    WHERE s.{state_key}=%s AND EXISTS (
+                        SELECT 1 FROM {self._quoted_table_name(table)} WHERE id=%s AND is_deleted=0
+                    ) ORDER BY m.summary_version DESC LIMIT 1""",
+                (scope.session_id, current_id),
             )
-        else:
-            database.execute(
-                """
-                INSERT INTO bot_private_summary(
-                    peer_user_id, peer_nickname, summary_version, summary_text, summary_json,
-                    source_start_message_id, source_end_message_id, source_message_count,
-                    created_by_model, is_active
-                ) VALUES(%s, %s, %s, %s, NULL, %s, %s, %s, %s, 1)
-                """,
-                (
-                    scope.session_id,
-                    self._get_user_nickname(event),
-                    version,
-                    summary,
-                    source_start_message_id,
-                    source_end_message_id,
-                    int(source_message_count),
-                    created_by_model,
-                ),
+            memory = cursor.fetchone()
+            if not memory:
+                return None
+            cursor.execute(
+                f"""SELECT role, content_text AS content FROM {self._quoted_table_name(table)}
+                    WHERE id > %s AND id <> %s AND is_deleted=0 ORDER BY id DESC LIMIT %s""",
+                (memory.get("last_summary_message_id") or 0, current_id, limit),
             )
-        logger.info(
-            "会话摘要保存成功: session=%s:%s version=%s source_end=%s source_count=%s",
-            scope.session_type,
-            scope.session_id,
-            version,
-            source_end_message_id,
-            source_message_count,
+            return list(reversed(cursor.fetchall())), str(memory.get("summary_text") or "")
+
+    def summary_batch(
+        self, event: Event, after: int, threshold: int, limit: int,
+    ) -> list[dict[str, Any]]:
+        table = self._message_table(self.get_scope(event))
+        if not table:
+            return []
+        table = self._quoted_table_name(table)
+        # Probe only IDs before fetching potentially large message contents.
+        if not database.fetch_one(
+            f"SELECT id FROM {table} WHERE id>%s AND is_deleted=0 ORDER BY id LIMIT 1 OFFSET %s",
+            (after, threshold),
+        ):
+            return []
+        return database.fetch_all(
+            f"""SELECT id, role, content_text AS content FROM {table}
+                WHERE id>%s AND is_deleted=0 ORDER BY id ASC LIMIT %s""",
+            (after, limit),
         )
-        return version
+
+    def save_summary(
+        self, event: Event, summary: str, *, previous: SummaryState,
+        source: list[dict[str, Any]], cooldown_until: int,
+    ) -> bool:
+        scope = self.get_scope(event)
+        table = self._message_table(scope)
+        if not table or not source:
+            return False
+        summary_table, key = self._summary_table(scope)
+        state_table, state_key = self._state_table(scope)
+        name_column, name = (("group_name", self._get_group_name(event)) if scope.session_type == "group"
+                             else ("peer_nickname", self._get_user_nickname(event)))
+        start, end = source[0]["id"], source[-1]["id"]
+        with database.transaction() as cursor:
+            cursor.execute(
+                f"""SELECT summary_version, last_summary_message_id FROM {state_table}
+                    WHERE {state_key}=%s FOR UPDATE""", (scope.session_id,),
+            )
+            state = cursor.fetchone()
+            if (not state or state["summary_version"] != previous.summary_version
+                    or (state["last_summary_message_id"] or 0) != previous.last_summary_message_id):
+                return False
+            # Ignore stale completions after a clear, edit or deletion during generation.
+            cursor.execute(
+                f"""SELECT id, role, content_text AS content FROM {self._quoted_table_name(table)}
+                    WHERE id>%s AND id<=%s AND is_deleted=0 ORDER BY id""",
+                (previous.last_summary_message_id, end),
+            )
+            if list(cursor.fetchall()) != source:
+                return False
+            cursor.execute(
+                f"SELECT MAX(summary_version) AS version FROM {summary_table} WHERE {key}=%s",
+                (scope.session_id,),
+            )
+            version = max(previous.summary_version, cursor.fetchone()["version"] or 0) + 1
+            cursor.execute(
+                f"UPDATE {summary_table} SET is_active=0 WHERE {key}=%s AND is_active=1",
+                (scope.session_id,),
+            )
+            cursor.execute(
+                f"""INSERT INTO {summary_table}({key}, {name_column}, summary_version, summary_text,
+                    source_start_message_id, source_end_message_id, source_message_count, is_active)
+                    VALUES(%s, %s, %s, %s, %s, %s, %s, 1)""",
+                (scope.session_id, name, version, summary, start, end, len(source)),
+            )
+            cursor.execute(
+                f"""UPDATE {state_table} SET summary_version=%s, last_summary_message_id=%s,
+                    summary_cooldown_until=%s WHERE {state_key}=%s""",
+                (version, end, datetime.fromtimestamp(cooldown_until), scope.session_id),
+            )
+        return True
 
     def get_history_version(self, event: Event) -> int:
         scope = self.get_scope(event)
@@ -394,45 +420,6 @@ class SessionStore:
             summary_version=int(row.get("summary_version") or 0),
             last_summary_message_id=int(row.get("last_summary_message_id") or 0),
             cooldown_until=self._datetime_to_timestamp(row.get("summary_cooldown_until")),
-        )
-
-    def save_summary_state(
-        self,
-        event: Event,
-        *,
-        summary_version: int,
-        last_summary_message_id: int,
-        cooldown_until: int,
-    ) -> None:
-        scope = self.get_scope(event)
-        state_table, state_key = self._state_table(scope)
-        last_message_id = self._get_last_message_id(scope)
-        cooldown_dt = datetime.fromtimestamp(cooldown_until) if cooldown_until else None
-        database.execute(
-            f"""
-            INSERT INTO {state_table}({state_key}, last_message_id, last_summary_message_id, summary_version, summary_cooldown_until)
-            VALUES(%s, %s, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE
-                last_message_id=VALUES(last_message_id),
-                last_summary_message_id=VALUES(last_summary_message_id),
-                summary_version=VALUES(summary_version),
-                summary_cooldown_until=VALUES(summary_cooldown_until)
-            """,
-            (
-                scope.session_id,
-                last_message_id,
-                int(last_summary_message_id),
-                int(summary_version),
-                cooldown_dt,
-            ),
-        )
-        logger.info(
-            "摘要状态已保存: session=%s:%s summary_version=%s last_summary_message_id=%s cooldown_until=%s",
-            scope.session_type,
-            scope.session_id,
-            summary_version,
-            last_summary_message_id,
-            cooldown_until,
         )
 
     def ensure_message_registry_schema(self) -> None:
