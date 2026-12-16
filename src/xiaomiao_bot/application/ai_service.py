@@ -84,8 +84,7 @@ class AIService:
         self.max_completion_tokens = 1024
         self.max_tool_payload_chars = 2200
         self.tool_retry_interval_seconds = 5
-        self.tools_disabled_at: float | None = None
-        self.enable_tools = True
+        self._tools_disabled_until: dict[str, float] = {}
         self._summary_locks: MutableMapping[str, asyncio.Lock] = {}
         if image_cache_store is not None:
             self.image_cache_store = image_cache_store
@@ -130,8 +129,11 @@ class AIService:
     def get_summary_min_new_messages(self) -> int:
         return self.runtime_config_store.get_int(CFG_SUMMARY_MIN_NEW_MESSAGES, 12)
 
-    def _sync_tool_flag(self) -> None:
-        self.enable_tools = self.runtime_config_store.get_bool(CFG_ENABLE_TOOLS, True)
+    def _tools_available(self, model: str) -> bool:
+        return (
+            self.runtime_config_store.get_bool(CFG_ENABLE_TOOLS, True)
+            and time.monotonic() >= self._tools_disabled_until.get(model, 0)
+        )
 
     def get_base_prompt(self) -> str:
         return str(self.runtime_config_store.get(CFG_PROMPT_BASE, DEFAULT_PROMPT_BASE))
@@ -165,14 +167,6 @@ class AIService:
             history.pop(0)
         return history
 
-    def maybe_reenable_tools(self) -> None:
-        if self.enable_tools or self.tools_disabled_at is None:
-            return
-        if time.time() - self.tools_disabled_at >= self.tool_retry_interval_seconds:
-            self.enable_tools = True
-            self.tools_disabled_at = None
-            logger.info("工具能力冷却结束，已自动重新开启")
-
     def format_tool_list(self) -> str:
         lines: list[str] = []
         for tool in self.tools.get_openai_tools():
@@ -184,6 +178,8 @@ class AIService:
         return "\n".join(lines) if lines else "无可用工具"
 
     def format_allowed_tool_list(self, allowed_tool_names: set[str] | None) -> str:
+        if allowed_tool_names == set():
+            return "无可用工具"
         lines: list[str] = []
         for tool in self.tools.get_openai_tools(allowed_tool_names=allowed_tool_names):
             function = tool.get("function", {})
@@ -410,8 +406,13 @@ class AIService:
         history = self.session_store.get_history(event)
         history = await self._summarize_if_needed(event, history, is_private)
         summary = self.session_store.get_summary(event)
-        allowed_tool_names = self._select_allowed_tool_names(event, context_msg, is_at_me=is_at_me, is_poke=is_poke)
-
+        use_model = (self.runtime_config_store.get_vision_model() if prepared_image_urls
+                     else self.runtime_config_store.get_text_model())
+        active_model = use_model
+        allow_tools = self._tools_available(use_model)
+        allowed_tool_names = self._select_allowed_tool_names(
+            event, context_msg, is_at_me=is_at_me, is_poke=is_poke,
+        ) if allow_tools else set()
         cleaned_history = self.clean_history(history[:])
         request_messages: list[dict[str, Any]] = [
             {
@@ -428,13 +429,6 @@ class AIService:
         request_messages.extend(cleaned_history[:-1])
         request_messages.append({"role": "user", "content": self._build_user_content(context_msg, prepared_image_urls)})
 
-        self._sync_tool_flag()
-        self.maybe_reenable_tools()
-        text_model = self.runtime_config_store.get_text_model()
-        vision_model = self.runtime_config_store.get_vision_model()
-        use_model = vision_model if prepared_image_urls else text_model
-        active_model = use_model
-        allow_tools = self.enable_tools
         logger.info("正在请求AI...")
         logger.info("工具能力开关状态: %s", "开启" if allow_tools else "关闭")
         logger.info("本次可见工具数: %s", len(allowed_tool_names))
@@ -507,6 +501,8 @@ class AIService:
                 if should_continue is not None and not should_continue():
                     logger.info("会话触发已更新，放弃旧AI回复后续处理")
                     return False, ""
+                if not allow_tools or not self._tools_available(active_model):
+                    break
                 executed = await self._run_tool_calls(
                     response,
                     request_messages,
@@ -596,6 +592,8 @@ class AIService:
                         return False, ""
 
             pseudo_tool_call = self._extract_pseudo_tool_call(reply_content) or self._extract_json_tool_call(reply_content)
+            if pseudo_tool_call and not (allow_tools and self._tools_available(active_model)):
+                return False, ""
             if pseudo_tool_call:
                 tool_name, params = pseudo_tool_call
                 if self._is_tool_allowed(tool_name, allowed_tool_names):
@@ -747,7 +745,7 @@ class AIService:
 
         if reason == "tools_unsupported" and allow_tools:
             logger.warning("回滚策略: 当前模型不支持 tools，关闭工具后重试 model=%s", use_model)
-            self.tools_disabled_at = time.time()
+            self._tools_disabled_until[use_model] = time.monotonic() + self.tool_retry_interval_seconds
             try:
                 response = await self._create_completion_with_audit(
                     event,
@@ -972,7 +970,7 @@ class AIService:
                 if enable_thinking:
                     kwargs["extra_body"] = {"include_reasoning": True}
 
-                if allow_tools and self.enable_tools:
+                if allow_tools and self._tools_available(model):
                     openai_tools = self.tools.get_openai_tools(allowed_tool_names=allowed_tool_names)
                     if openai_tools:
                         kwargs["tools"] = openai_tools
@@ -1007,7 +1005,7 @@ class AIService:
                     enable_thinking = False
                     retry_count += 1
                     continue
-                if allow_tools and self.enable_tools and any(
+                if "tools" in kwargs and any(
                     token in err_text
                     for token in ("tools", "tool_choice", "function call", "function_call", "unexpected keyword argument")
                 ):

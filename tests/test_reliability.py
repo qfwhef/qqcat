@@ -1,5 +1,6 @@
 """Exercise real application methods without a live model, QQ or database."""
 
+import time
 import unittest
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, Mock
@@ -60,6 +61,15 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
                 ["extra_body" in c.kwargs for c in create.await_args_list],
                 [True] if not limit else [True, False],
             )
+
+    async def test_tool_switch_and_cooldown_are_independent(self):
+        ai = make_ai()
+        ai._tools_disabled_until["old"] = time.monotonic() - 10
+        self.assertFalse(ai._tools_available("old"))
+        ai.runtime_config_store.get_bool.return_value = True
+        ai._tools_disabled_until["old"] = time.monotonic() + 10
+        self.assertFalse(ai._tools_available("old"))
+        self.assertTrue(ai._tools_available("other"))
 
     async def test_invalid_image_path_falls_back_once(self):
         ai = make_ai()
