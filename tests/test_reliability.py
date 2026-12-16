@@ -61,6 +61,15 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
                 [True] if not limit else [True, False],
             )
 
+    async def test_invalid_image_path_falls_back_once(self):
+        ai = make_ai()
+        images = Obj(generate=AsyncMock(side_effect=api_error("invalid_path")))
+        responses = Obj(create=AsyncMock(return_value="image"))
+        ai._get_openai_client = lambda: Obj(images=images, responses=responses)
+        self.assertEqual(await ai._create_image_generation(prompt="moon", model="paint"), "image")
+        images.generate.assert_awaited_once()
+        responses.create.assert_awaited_once()
+
     def test_local_config_write_invalidates_cache(self):
         store = RuntimeConfigStore()
         store._read_runtime_row = Mock(side_effect=[{"enable_tools": 1}, {"enable_tools": 0}])

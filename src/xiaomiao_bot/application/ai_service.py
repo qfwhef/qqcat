@@ -1052,7 +1052,8 @@ class AIService:
                         raise
                     await asyncio.sleep(1.2**retry_count)
                     continue
-                if self._should_try_responses_image_generation(err_text):
+                if (exc.status_code in {400, 404, 405, 422}
+                        and self._should_try_responses_image_generation(err_text)):
                     responses_model = self._select_responses_image_model(model)
                     logger.warning(
                         "生图接口拒绝 Images API 调用，尝试 Responses image_generation 工具: image_model=%s responses_model=%s",
@@ -1173,13 +1174,13 @@ class AIService:
 
     @staticmethod
     def _should_try_responses_image_generation(err_text: str) -> bool:
+        if "invalid_path" in err_text:
+            return True
         if "image_generation" in err_text or "image generation" in err_text:
             return True
         if "tool choice" in err_text and "image" in err_text:
             return True
         if "gpt-image" in err_text and ("is only" in err_text or "only support" in err_text):
-            return True
-        if "gpt-image" in err_text and "503" in err_text:
             return True
         return False
 
