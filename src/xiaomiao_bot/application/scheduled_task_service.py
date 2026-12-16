@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -21,7 +22,7 @@ from ..core.config import settings
 from ..core.logging import get_logger
 from ..infrastructure.database import database, dumps_json, loads_json
 from ..infrastructure.image_cache_store import ImageCacheStore
-from .delivery import deliver_reply
+from .delivery import deliver_reply, is_bot_ready
 
 logger = get_logger("定时任务")
 _IMAGE_CACHE_CLEANUP_JOB_ID = "system_image_cache_cleanup"
@@ -389,17 +390,21 @@ class ScheduledTaskService:
         task = self._normalize_task_row(row)
         if not ignore_status and task["status"] != "active":
             return
-        success = False
-        error_message: str | None = None
-        try:
-            bot = get_bot()
-            target_ids = task["target_ids"]
-            for target_id in target_ids:
+        errors = []
+        targets = list(dict.fromkeys(task["target_ids"]))
+        if not targets:
+            errors.append("缺少投递目标")
+        # Wait only before dispatch. An interrupted send must not be replayed.
+        deadline = asyncio.get_running_loop().time() + 30
+        for target_id in targets:
+            try:
+                bot = await self._wait_for_bot(deadline)
                 await self._send_target(bot, task, int(target_id))
-            success = True
-        except Exception as exc:  # noqa: BLE001
-            error_message = str(exc)
-            logger.error("定时任务执行失败: task_id=%s error=%s", task_id, exc)
+            except Exception as exc:
+                errors.append(f"{target_id}: {type(exc).__name__} {str(exc)[:160]}")
+                logger.warning("定时任务投递失败 task=%s target=%s error=%s", task_id, target_id, exc)
+        success = not errors
+        error_message = " | ".join(errors)[:2000] or None
 
         next_run_at = None
         job = self.scheduler.get_job(self._job_id(task_id))
@@ -433,6 +438,20 @@ class ScheduledTaskService:
                 int(task_id),
             ),
         )
+
+    @staticmethod
+    async def _wait_for_bot(deadline: float) -> Any:
+        while True:
+            try:
+                bot = get_bot()
+            except ValueError:
+                bot = None
+            if bot is not None and await is_bot_ready(bot):
+                return bot
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise RuntimeError("等待 QQ 网关上线超时，未发送")
+            await asyncio.sleep(min(2, remaining))
 
     async def _send_target(self, bot: Any, task: dict[str, Any], target: int) -> None:
         kind = task["target_type"]

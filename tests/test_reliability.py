@@ -17,7 +17,7 @@ from xiaomiao_bot.adapters.onebot import MessageParser
 from xiaomiao_bot.application import scheduled_task_service as scheduler
 from xiaomiao_bot.application.ai_service import AIService
 from xiaomiao_bot.application.chat_service import ChatService
-from xiaomiao_bot.application.delivery import MissingReceipt, deliver_reply
+from xiaomiao_bot.application.delivery import MissingReceipt, deliver_reply, is_bot_ready
 from xiaomiao_bot.domain.models import GeneratedReply, SummaryState
 from xiaomiao_bot.infrastructure.runtime_config_store import RuntimeConfigStore
 from xiaomiao_bot.infrastructure.session_store import SessionStore
@@ -252,6 +252,20 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.service.scheduler.get_job.return_value = None
 
     @patch.object(scheduler, "database")
+    async def test_target_failure_does_not_skip_next_target(self, db):
+        db.fetch_one.return_value = dict(
+            status="active", target_ids_json=[1, 2, 3, 3], schedule_type="once"
+        )
+        self.service._wait_for_bot = AsyncMock()
+        self.service._send_target = AsyncMock(side_effect=[None, ActionFailed(retcode=16), None])
+        await self.service._dispatch_task(1, ignore_status=False)
+        self.assertEqual([c.args[2] for c in self.service._send_target.await_args_list], [1, 2, 3])
+        result = db.execute.call_args.args[1]
+        self.assertEqual(result[2], "failed")
+        self.assertIn("2:", result[3])
+        self.assertEqual(result[4], "paused")
+
+    @patch.object(scheduler, "database")
     def test_expired_job_is_not_replayed(self, db):
         past = datetime.now(self.service.timezone) - timedelta(hours=1)
         row = dict(
@@ -268,3 +282,15 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.service._schedule_row(row)
         self.service.scheduler.add_job.assert_not_called()
         self.assertIn("missed", db.execute.call_args.args[0])
+
+    async def test_bot_recovery_before_sending(self):
+        bot = Obj(get_status=AsyncMock(return_value=dict(online=True, good=True)))
+        with (
+            patch.object(scheduler, "get_bot", side_effect=[ValueError(), bot]),
+            patch.object(asyncio, "sleep", new=AsyncMock()),
+        ):
+            self.assertIs(
+                await self.service._wait_for_bot(asyncio.get_running_loop().time() + 1), bot
+            )
+        bot.get_status.return_value = dict(online=False, good=True)
+        self.assertFalse(await is_bot_ready(bot))
