@@ -1326,7 +1326,9 @@ class SessionStore:
                 or ""
             )
             or None,
-            "quoted_role": "user",
+            "quoted_role": "assistant" if sender_user_id and str(sender_user_id) == str(
+                getattr(event, "self_id", None)
+            ) else "user",
             "quoted_sender_user_id": int(sender_user_id) if sender_user_id else None,
             "quoted_sender_nickname": str(sender_nickname).strip() if sender_nickname else None,
             "quoted_text": quoted_text,
@@ -1362,7 +1364,7 @@ class SessionStore:
             f"""
             SELECT {columns}
             FROM {self._quoted_table_name(table_name)}
-            WHERE platform_message_id=%s
+            WHERE platform_message_id=%s AND is_deleted=0
             LIMIT 1
             """,
             (platform_message_id,),

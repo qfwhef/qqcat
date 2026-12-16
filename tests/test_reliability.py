@@ -1,10 +1,25 @@
 """Exercise real application methods without a live model, QQ or database."""
 
 import unittest
-from unittest.mock import Mock
+from types import SimpleNamespace as Obj
+from unittest.mock import AsyncMock, Mock
 
+from nonebot.adapters.onebot.v11 import Message
 
+from xiaomiao_bot.adapters.onebot import MessageParser
 from xiaomiao_bot.infrastructure.runtime_config_store import RuntimeConfigStore
+
+
+class DeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reuse_adapter_quote(self):
+        bot = Obj(get_msg=AsyncMock(), self_id=1)
+        event = Obj(
+            message=Message("question"),
+            reply=Obj(message_id=55, raw_message="answer", sender={"nickname": "u"}),
+        )
+        parsed = await MessageParser().parse_message(bot, event)
+        self.assertIn("answer", parsed)
+        bot.get_msg.assert_not_awaited()
 
 
 class ModelTests(unittest.IsolatedAsyncioTestCase):

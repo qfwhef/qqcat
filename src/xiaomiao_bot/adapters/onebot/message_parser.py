@@ -29,7 +29,8 @@ class MessageParser:
         at_bot_present = False
         reply_present = False
         raw_message_text = str(event.message)
-        event_reply_id = self._extract_reply_id_from_event_reply(getattr(event, "reply", None))
+        reply = getattr(event, "reply", None)
+        event_reply_id = self._extract_reply_id_from_event_reply(reply)
         raw_reply_id = event_reply_id or self._extract_reply_id(raw_message_text)
 
         for segment in event.message:
@@ -39,7 +40,7 @@ class MessageParser:
 
             if segment.type == "reply":
                 reply_present = True
-                reply_text = await self._parse_reply_segment(bot, segment.data)
+                reply_text = await self._parse_reply_segment(bot, segment.data, reply)
                 if reply_text:
                     raw_text_list.append(f"{reply_text} ")
                 continue
@@ -62,11 +63,8 @@ class MessageParser:
             raw_text_list.append(mention_text)
 
         if not reply_present and raw_reply_id:
-            fallback_reply_text = await self._parse_reply_segment(bot, {"id": raw_reply_id})
-            raw_text_list.insert(0, f"{fallback_reply_text or f'[回复消息 id={raw_reply_id}]'} ")
-        elif raw_reply_id and "[回复消息" not in "".join(raw_text_list):
-            fallback_reply_text = await self._parse_reply_segment(bot, {"id": raw_reply_id})
-            raw_text_list.insert(0, f"{fallback_reply_text or f'[回复消息 id={raw_reply_id}]'} ")
+            reply_text = await self._parse_reply_segment(bot, {"id": raw_reply_id}, reply)
+            raw_text_list.insert(0, f"{reply_text} ")
 
         parsed_message = "".join(raw_text_list).strip()
         if parsed_message:
@@ -99,16 +97,19 @@ class MessageParser:
                 return f" @{target_qq} "
         return f" @{target_qq} "
 
-    async def _parse_reply_segment(self, bot: Bot, reply_data: dict[str, Any]) -> str:
+    async def _parse_reply_segment(self, bot: Bot, reply_data: dict[str, Any], reply: Any = None) -> str:
         message_id = reply_data.get("id")
         if not message_id:
             return ""
 
-        try:
-            message = await bot.get_msg(message_id=int(message_id))
-        except Exception:
-            logger.warning("reply get_msg failed: %s", message_id)
-            return "[回复消息]"
+        message = reply
+        if (self._extract_reply_id_from_event_reply(reply) != str(message_id)
+                or not self._extract_reply_content(reply)):
+            try:
+                message = await bot.get_msg(message_id=int(message_id))
+            except Exception:
+                logger.warning("reply get_msg failed: %s", message_id)
+                return "[回复消息不可用]"
 
         sender = self._get_mapping_value(message, "sender") or {}
         sender_name = (
