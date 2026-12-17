@@ -58,11 +58,34 @@ def build_expression_message(
     return msg
 
 
-def build_text_messages(reply_content: str, *, max_chars: int, parse_at: bool = True) -> list[Message]:
+def is_valid_platform_message_id(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    text = str(value).strip()
+    return bool(re.fullmatch(r"-?[0-9]{1,20}", text)) and int(text) != 0
+
+
+def strip_reply_segment(message: Message) -> Message:
+    return Message([segment for segment in message if getattr(segment, "type", "") != "reply"])
+
+
+def build_text_messages(
+    reply_content: str,
+    *,
+    max_chars: int,
+    parse_at: bool = True,
+    reply_to_message_id: str | int | None = None,
+) -> list[Message]:
     chunks = split_text_chunks(reply_content, max_chars=max_chars)
-    if parse_at:
-        return [build_at_message(chunk) for chunk in chunks]
-    return [Message(chunk) for chunk in chunks]
+    messages = (
+        [build_at_message(chunk) for chunk in chunks]
+        if parse_at
+        else [Message(chunk) for chunk in chunks]
+    )
+    if messages and is_valid_platform_message_id(reply_to_message_id):
+        reply_seg = MessageSegment.reply(int(str(reply_to_message_id).strip()))
+        messages[0] = Message(reply_seg) + messages[0]
+    return messages
 
 
 async def enrich_reply_context(bot: Bot, event: Event, msg: str) -> str:

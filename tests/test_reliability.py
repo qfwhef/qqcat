@@ -13,14 +13,16 @@ from nonebot.adapters.onebot.v11 import Message, MessageSegment
 from nonebot.adapters.onebot.v11.exception import ActionFailed
 from openai import APIStatusError
 
-from xiaomiao_bot.adapters.onebot import MessageParser
+from xiaomiao_bot.adapters.onebot import MessageParser, build_text_messages
 from xiaomiao_bot.application import scheduled_task_service as scheduler
 from xiaomiao_bot.application.ai_service import AIService
 from xiaomiao_bot.application.chat_service import ChatService
+from xiaomiao_bot.application.command_service import CommandService
 from xiaomiao_bot.application.delivery import MissingReceipt, deliver_reply, is_bot_ready
 from xiaomiao_bot.domain.models import GeneratedReply, SummaryState
 from xiaomiao_bot.infrastructure.runtime_config_store import RuntimeConfigStore
 from xiaomiao_bot.infrastructure.session_store import SessionStore
+from xiaomiao_bot.tools.registry import ToolRegistry
 
 
 def api_error(message, status=400):
@@ -294,3 +296,353 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             )
         bot.get_status.return_value = dict(online=False, good=True)
         self.assertFalse(await is_bot_ready(bot))
+
+
+class PokeAndQuoteTests(unittest.IsolatedAsyncioTestCase):
+    def _make_registry(self) -> ToolRegistry:
+        registry = ToolRegistry.__new__(ToolRegistry)
+        registry._builtin_tools = {}
+        registry._poke_cooldowns = {}
+        registry.poke_cooldown_seconds = 10.0
+        registry._poke_back_history = {}
+        registry._poke_back_cooldown_until = {}
+        registry.poke_back_window_seconds = 120.0
+        registry.poke_back_max_per_window = 3
+        registry.poke_back_loop_cooldown_seconds = 180.0
+        registry._poke_tracking_max_keys = 512
+        registry._register_builtin_tools()
+        registry._get_runtime_tools = lambda: dict(registry._builtin_tools)
+        return registry
+
+    async def test_poke_tool_group_private_guards_and_fallback(self):
+        registry = self._make_registry()
+        bot = Obj(
+            self_id="999888",
+            call_api=AsyncMock(side_effect=[ActionFailed(retcode=1404), None, None]),
+        )
+        group_event = Obj(group_id=666, user_id=123456, self_id="999888")
+        res = await registry.execute("poke_user", '{"user_id": "222333"}', group_event, bot=bot)
+        self.assertTrue(res["ok"])
+        self.assertEqual(bot.call_api.await_args_list[0].args, ("send_poke",))
+        self.assertEqual(bot.call_api.await_args_list[1].args, ("group_poke",))
+        self.assertEqual(
+            bot.call_api.await_args_list[1].kwargs,
+            {"user_id": 222333, "group_id": 666},
+        )
+
+        # Cooldown blocks immediate repeat poke to same target.
+        again = await registry.execute("poke_user", '{"user_id": "222333"}', group_event, bot=bot)
+        self.assertFalse(again["ok"])
+        self.assertIn("刚刚拍过", again["error"])
+
+        # Official QQ bot and self are refused.
+        official = await registry.execute(
+            "poke_user", '{"user_id": "2854196310"}', group_event, bot=bot
+        )
+        self.assertFalse(official["ok"])
+        self_poke = await registry.execute(
+            "poke_user", '{"user_id": "999888"}', group_event, bot=bot
+        )
+        self.assertFalse(self_poke["ok"])
+
+        # Private chat always pokes the peer regardless of requested user_id.
+        priv_event = Obj(user_id=555666, self_id="999888")
+        priv_res = await registry.execute("poke_user", '{"user_id": "777888"}', priv_event, bot=bot)
+        self.assertTrue(priv_res["ok"])
+        self.assertEqual(bot.call_api.await_args_list[2].args, ("send_poke",))
+        self.assertEqual(bot.call_api.await_args_list[2].kwargs, {"user_id": 555666})
+
+    async def test_poke_slash_command_targets_and_toggle(self):
+        ai = make_ai()
+        ai.tools = self._make_registry()
+        service = ChatService(ai.parser, ai.session_store, CommandService(ai.session_store, 100), ai)
+        bot = Obj(
+            self_id="999888",
+            call_api=AsyncMock(return_value=None),
+            get_group_member_info=AsyncMock(return_value={"card": "Alice"}),
+        )
+
+        # /poke @member in group
+        at_event = Obj(
+            group_id=100,
+            user_id=111111,
+            message_id=10,
+            self_id="999888",
+            is_tome=lambda: False,
+            reply=None,
+            message=Message(MessageSegment.text("/poke ") + MessageSegment.at(222222)),
+            sender=Obj(card="Caller", nickname="Caller"),
+        )
+        result = await service.handle_event(bot, at_event)
+        self.assertFalse(result.should_finish)
+        bot.call_api.assert_awaited_once_with("send_poke", user_id=222222, group_id=100)
+
+        # Reply to another member + /poke
+        bot.call_api.reset_mock()
+        reply_event = Obj(
+            group_id=100,
+            user_id=111111,
+            message_id=11,
+            self_id="999888",
+            is_tome=lambda: False,
+            reply=Obj(message_id=9, raw_message="hi", sender={"user_id": 333333, "nickname": "Bob"}),
+            message=Message("/poke"),
+            sender=Obj(card="Caller", nickname="Caller"),
+        )
+        result = await service.handle_event(bot, reply_event)
+        self.assertFalse(result.should_finish)
+        bot.call_api.assert_awaited_once_with("send_poke", user_id=333333, group_id=100)
+
+        # Disabled in tool registry blocks /poke cleanly
+        ai.tools._get_runtime_tools = dict
+        disabled = await service.handle_event(bot, reply_event)
+        self.assertTrue(disabled.should_finish)
+        self.assertIn("已", disabled.finish_text)
+
+    async def test_quote_directive_group_default_specific_and_private(self):
+        ai = make_ai()
+        ai.session_store.get_recent_quotable_messages.return_value = [
+            {
+                "id": 1,
+                "platform_message_id": "1001",
+                "role": "user",
+                "sender_user_id": 11,
+                "sender_card": "Alice",
+                "content_text": "[2026-12-17 09:00:00][Alice|11]: 晚上吃什么",
+            },
+            {
+                "id": 2,
+                "platform_message_id": "1002",
+                "role": "user",
+                "sender_user_id": 22,
+                "sender_card": "Bob",
+                "content_text": "[2026-12-17 09:01:00][Bob|22]: 明天几点开会",
+            },
+        ]
+        group_event = Obj(user_id=22, group_id=123, message_id=1002, message=[])
+
+        # Group default: no directive -> quotes current trigger message 1002
+        ai._create_completion_with_audit = AsyncMock(
+            return_value=Obj(choices=[Obj(message=Obj(content="十点开会喵", tool_calls=[]))])
+        )
+        reply = await ai.process_message(group_event, "明天几点开会", "Bob", True)
+        self.assertEqual(reply, GeneratedReply("十点开会喵", "mock", reply_to_message_id="1002"))
+
+        # Group explicit quote of earlier message #1 -> quotes 1001 and strips tag
+        ai._create_completion_with_audit = AsyncMock(
+            return_value=Obj(choices=[Obj(message=Obj(content="[quote:1] 吃火锅吧喵", tool_calls=[]))])
+        )
+        reply = await ai.process_message(group_event, "明天几点开会", "Bob", True)
+        self.assertEqual(reply, GeneratedReply("吃火锅吧喵", "mock", reply_to_message_id="1001"))
+
+        # Group explicit opt-out [quote:none]
+        ai._create_completion_with_audit = AsyncMock(
+            return_value=Obj(choices=[Obj(message=Obj(content="[quote:none] 大家早安", tool_calls=[]))])
+        )
+        reply = await ai.process_message(group_event, "明天几点开会", "Bob", True)
+        self.assertEqual(reply, GeneratedReply("大家早安", "mock", reply_to_message_id=None))
+
+        # Invalid/hallucinated ref is stripped and falls back to default
+        ai._create_completion_with_audit = AsyncMock(
+            return_value=Obj(choices=[Obj(message=Obj(content="[quote:999] 随便聊聊", tool_calls=[]))])
+        )
+        reply = await ai.process_message(group_event, "明天几点开会", "Bob", True)
+        self.assertEqual(reply, GeneratedReply("随便聊聊", "mock", reply_to_message_id="1002"))
+
+        # Private chat: default None, explicit [quote:1] quotes 1001
+        priv_event = Obj(user_id=22, message_id=1002, message=[])
+        ai._create_completion_with_audit = AsyncMock(
+            return_value=Obj(choices=[Obj(message=Obj(content="直接回复", tool_calls=[]))])
+        )
+        reply = await ai.process_message(priv_event, "你好", "Bob", True)
+        self.assertEqual(reply, GeneratedReply("直接回复", "mock", reply_to_message_id=None))
+
+        ai._create_completion_with_audit = AsyncMock(
+            return_value=Obj(choices=[Obj(message=Obj(content="[quote:1] 你刚问的火锅", tool_calls=[]))])
+        )
+        reply = await ai.process_message(priv_event, "你好", "Bob", True)
+        self.assertEqual(reply, GeneratedReply("你刚问的火锅", "mock", reply_to_message_id="1001"))
+
+    async def test_reply_delivery_first_chunk_only_and_1404_degradation(self):
+        chunks = build_text_messages("abcd", max_chars=2, parse_at=False, reply_to_message_id="1001")
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(chunks[0][0].type, "reply")
+        self.assertEqual(chunks[0][0].data["id"], "1001")
+        self.assertTrue(all(seg.type != "reply" for seg in chunks[1]))
+
+        # Confirmed quoted reply: history text excludes [reply], reply_to_message_id passed on chunk 1 only
+        store = Mock()
+        send = AsyncMock(side_effect=[{"message_id": 2001}, {"message_id": 2002}])
+        await deliver_reply(store, None, chunks, "mock", send)
+        first_call = store.append_assistant_message.call_args_list[0]
+        second_call = store.append_assistant_message.call_args_list[1]
+        self.assertEqual(first_call.args[1], "ab")
+        self.assertEqual(first_call.kwargs["reply_to_message_id"], "1001")
+        self.assertEqual(second_call.args[1], "cd")
+        self.assertNotIn("reply_to_message_id", second_call.kwargs)
+
+        # 1404 (reply target missing in gateway cache) degrades once without reply segment
+        store2 = Mock()
+        send2 = AsyncMock(side_effect=[ActionFailed(retcode=1404), {"message_id": 2003}])
+        await deliver_reply(store2, None, [chunks[0]], "mock", send2)
+        self.assertEqual(send2.await_count, 2)
+        self.assertTrue(all(seg.type != "reply" for seg in send2.await_args_list[1].args[0]))
+        self.assertNotIn("reply_to_message_id", store2.append_assistant_message.call_args.kwargs)
+
+    async def test_scheduled_task_excludes_poke_and_self_poke_notice_ignored(self):
+        ai = make_ai()
+        ai.tools = self._make_registry()
+        task_event = Obj(group_id=100, user_id=0, message_id="task-abc")
+        allowed = ai._select_allowed_tool_names(task_event, "早安", is_at_me=False, is_poke=False)
+        self.assertNotIn("poke_user", allowed)
+
+        chat_event = Obj(group_id=100, user_id=123, message_id=99)
+        allowed_chat = ai._select_allowed_tool_names(chat_event, "拍我一下", is_at_me=True, is_poke=False)
+        self.assertIn("poke_user", allowed_chat)
+
+        poke_event = Obj(group_id=100, user_id=123, message_id="poke-1")
+        allowed_poke = ai._select_allowed_tool_names(poke_event, "“Alice”拍了拍“小喵”", is_at_me=False, is_poke=True)
+        self.assertIn("poke_user", allowed_poke)
+
+        service = ChatService(ai.parser, ai.session_store, Mock(), ai)
+        bot = Obj(self_id="999888")
+        self_poke_notice = Obj(
+            notice_type="notify",
+            sub_type="poke",
+            user_id=999888,
+            target_id=999888,
+            group_id=100,
+        )
+        self.assertFalse(service.should_queue_poke_event(bot, self_poke_notice))
+
+    async def test_ai_driven_poke_back_anti_loop_and_chat_tool_call(self):
+        ai = make_ai()
+        ai.tools = self._make_registry()
+        ai.runtime_config_store.get_bool.return_value = True
+        service = ChatService(ai.parser, ai.session_store, Mock(), ai)
+        bot = Obj(
+            self_id="999888",
+            call_api=AsyncMock(return_value=None),
+            send=AsyncMock(return_value={"message_id": 3001}),
+            get_group_member_info=AsyncMock(return_value={"card": "Alice"}),
+        )
+        poke_notice = Obj(
+            notice_type="notify",
+            sub_type="poke",
+            user_id=123456,
+            target_id=999888,
+            group_id=666,
+            raw_info=[],
+        )
+
+        # 1. AI chooses NOT to call poke_user: no hardcoded auto poke-back happens.
+        ai._create_completion_with_audit = AsyncMock(
+            return_value=Obj(choices=[Obj(message=Obj(content="干嘛拍我喵？", tool_calls=[]))])
+        )
+        await service.handle_poke_event(bot, poke_notice)
+        bot.call_api.assert_not_awaited()
+        bot.send.assert_awaited_once()
+        sent_msg = bot.send.await_args.kwargs["message"]
+        self.assertTrue(all(seg.type != "reply" for seg in sent_msg))
+        self.assertEqual(str(sent_msg), "干嘛拍我喵？")
+
+        # 2. AI decides to call poke_user (omitting user_id defaults to actor): pokes back & replies.
+        poke_back_call = Obj(
+            id="call_poke_back_1",
+            type="function",
+            function=Obj(name="poke_user", arguments="{}"),
+        )
+        ai._create_completion_with_audit = AsyncMock(
+            side_effect=[
+                Obj(choices=[Obj(message=Obj(content="", tool_calls=[poke_back_call]))]),
+                Obj(choices=[Obj(message=Obj(content="哼，拍回去啦喵", tool_calls=[]))]),
+            ]
+        )
+        await service.handle_poke_event(bot, poke_notice)
+        bot.call_api.assert_awaited_once_with("send_poke", user_id=123456, group_id=666)
+        self.assertEqual(bot.send.await_count, 2)
+        self.assertEqual(str(bot.send.await_args.kwargs["message"]), "哼，拍回去啦喵")
+
+        # 3. Immediate second poke_user call hits 10s cooldown: tool returns error, AI still replies in text.
+        ai._create_completion_with_audit = AsyncMock(
+            side_effect=[
+                Obj(choices=[Obj(message=Obj(content="", tool_calls=[poke_back_call]))]),
+                Obj(choices=[Obj(message=Obj(content="刚拍过你啦，先不拍了喵", tool_calls=[]))]),
+            ]
+        )
+        await service.handle_poke_event(bot, poke_notice)
+        self.assertEqual(bot.call_api.await_count, 1)
+        self.assertEqual(bot.send.await_count, 3)
+
+        # 4. Anti-loop guard blocks further poke-backs on poke-* events after max_per_window hits.
+        ai.tools._poke_cooldowns.clear()
+        ai.tools.poke_cooldown_seconds = 0.0
+        ai.tools.poke_back_max_per_window = 2
+        ai._create_completion_with_audit = AsyncMock(
+            side_effect=[
+                Obj(choices=[Obj(message=Obj(content="", tool_calls=[poke_back_call]))]),
+                Obj(choices=[Obj(message=Obj(content="再拍一下喵", tool_calls=[]))]),
+                Obj(choices=[Obj(message=Obj(content="", tool_calls=[poke_back_call]))]),
+                Obj(choices=[Obj(message=Obj(content="不跟你互拍啦喵", tool_calls=[]))]),
+            ]
+        )
+        await service.handle_poke_event(bot, poke_notice)
+        self.assertEqual(bot.call_api.await_count, 2)
+        await service.handle_poke_event(bot, poke_notice)
+        self.assertEqual(bot.call_api.await_count, 2)
+        self.assertEqual(bot.send.await_count, 5)
+
+        # 5. Normal chat turn can still call poke_user via native tool calling (not blocked by poke-back loop).
+        tool_call = Obj(
+            id="call_poke_chat",
+            type="function",
+            function=Obj(name="poke_user", arguments='{"user_id": "777888"}'),
+        )
+        ai._create_completion_with_audit = AsyncMock(
+            side_effect=[
+                Obj(choices=[Obj(message=Obj(content="", tool_calls=[tool_call]))]),
+                Obj(choices=[Obj(message=Obj(content="拍完啦喵", tool_calls=[]))]),
+            ]
+        )
+        chat_event = Obj(group_id=666, user_id=123456, message_id=4001, message=[])
+        reply = await ai.process_message(chat_event, "@小喵 拍一下777888", "Alice", True, bot=bot)
+        self.assertEqual(reply, GeneratedReply("拍完啦喵", "mock", reply_to_message_id="4001"))
+        self.assertEqual(
+            bot.call_api.await_args_list[-1].kwargs,
+            {"user_id": 777888, "group_id": 666},
+        )
+
+    async def test_filters_official_service_accounts_and_empty_private_notifications(self):
+        ai = make_ai()
+        ai._create_completion_with_audit = AsyncMock()
+        commands = Mock()
+        commands.parse_command.return_value = (None, None)
+        service = ChatService(ai.parser, ai.session_store, commands, ai)
+        bot = Obj(self_id="999888", send=AsyncMock())
+
+        # QQ Game Center (2747277822) is blocked even if it sends text.
+        game_center_event = Obj(
+            user_id=2747277822,
+            message_id=5001,
+            is_tome=lambda: True,
+            reply=None,
+            message=Message("游戏礼包提醒"),
+            sender=Obj(nickname="QQ游戏中心"),
+        )
+        await service.handle_event(bot, game_center_event)
+
+        # Any private empty/LightApp notification card (msg == "") must be ignored,
+        # not turned into "@小喵" and sent to AI.
+        empty_card_event = Obj(
+            user_id=123456789,
+            message_id=5002,
+            is_tome=lambda: True,
+            reply=None,
+            message=Message(),
+            sender=Obj(nickname="某官方服务号"),
+        )
+        await service.handle_event(bot, empty_card_event)
+
+        ai.session_store.append_user_message.assert_not_called()
+        ai._create_completion_with_audit.assert_not_awaited()
+        bot.send.assert_not_awaited()

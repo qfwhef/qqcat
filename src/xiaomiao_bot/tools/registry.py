@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import re
@@ -15,11 +16,14 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
+import nonebot
 from nonebot.adapters.onebot.v11 import Event
+from nonebot.adapters.onebot.v11.exception import ActionFailed
 
 from ..application.secret_service import SecretService, secret_service
 from ..core.async_blocking import run_blocking
 from ..core.config import settings
+from ..core.constants import is_official_qq_bot
 from ..core.logging import get_logger
 from ..core.ttl_cache import TimedValueCache
 from ..infrastructure.database import database, dumps_json, loads_json
@@ -28,6 +32,10 @@ from .mcp_descriptions import localize_mcp_tool
 
 logger = get_logger("ToolRegistry")
 ToolHandler = Callable[[dict[str, Any], Event], Awaitable[dict[str, Any]]]
+_CURRENT_BOT: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
+    "tool_current_bot",
+    default=None,
+)
 
 
 @dataclass(slots=True)
@@ -49,6 +57,7 @@ class ToolRegistry:
         "web_search": "网页搜索",
         "web_fetch": "网页抓取",
         "get_weather": "天气查询",
+        "poke_user": "拍一拍",
     }
     PYTHON_TOOL_RUNNER = r"""
 import inspect
@@ -114,6 +123,14 @@ except Exception as exc:  # noqa: BLE001
         self._runtime_tools_cache: TimedValueCache[dict[str, ToolDefinition]] = TimedValueCache(
             ttl_seconds=5.0
         )
+        self._poke_cooldowns: dict[tuple[str, int, int], float] = {}
+        self.poke_cooldown_seconds = 10.0
+        self._poke_back_history: dict[tuple[str, int, int], list[float]] = {}
+        self._poke_back_cooldown_until: dict[tuple[str, int, int], float] = {}
+        self.poke_back_window_seconds = 120.0
+        self.poke_back_max_per_window = 3
+        self.poke_back_loop_cooldown_seconds = 180.0
+        self._poke_tracking_max_keys = 512
         self._ensure_tool_table()
         self._ensure_mcp_tables()
         self._register_builtin_tools()
@@ -340,6 +357,30 @@ except Exception as exc:  # noqa: BLE001
                 handler=self._get_weather,
             )
         )
+        self.register(
+            ToolDefinition(
+                name="poke_user",
+                display_name="拍一拍",
+                description=(
+                    "在当前群聊或私聊中拍一拍对方或指定群成员（QQ 拍一拍/戳一戳互动）。"
+                    "当用户明确让你拍某人、或者对方拍了你你想回拍/逗一下对方时调用；不要频繁连拍同一人。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "user_id": {
+                            "type": "string",
+                            "description": (
+                                "目标用户的纯数字 QQ 号（可从消息前缀 [昵称|QQ号] 获取）；"
+                                "留空或私聊场景默认拍当前说话人。"
+                            ),
+                        }
+                    },
+                    "additionalProperties": False,
+                },
+                handler=self._poke_user,
+            )
+        )
 
     def register(self, definition: ToolDefinition) -> None:
         self._builtin_tools[definition.name] = definition
@@ -365,7 +406,17 @@ except Exception as exc:  # noqa: BLE001
             if tool_type is None or definition.tool_type == tool_type
         }
 
-    async def execute(self, tool_name: str, arguments_json: str | None, event: Event) -> dict[str, Any]:
+    def is_tool_enabled(self, tool_name: str) -> bool:
+        return tool_name in self._get_runtime_tools()
+
+    async def execute(
+        self,
+        tool_name: str,
+        arguments_json: str | None,
+        event: Event,
+        *,
+        bot: Any | None = None,
+    ) -> dict[str, Any]:
         definition = self._get_runtime_tools().get(tool_name)
         if not definition:
             return {"ok": False, "error": f"Unknown or disabled tool: {tool_name}"}
@@ -379,11 +430,15 @@ except Exception as exc:  # noqa: BLE001
         except json.JSONDecodeError:
             return {"ok": False, "error": "Tool arguments are not valid JSON"}
 
+        bot_token = _CURRENT_BOT.set(bot) if bot is not None else None
         try:
             result = await definition.handler(arguments, event)
             return {"ok": True, "tool": tool_name, "result": result}
         except Exception as exc:
             return {"ok": False, "tool": tool_name, "error": str(exc)}
+        finally:
+            if bot_token is not None:
+                _CURRENT_BOT.reset(bot_token)
 
     def _get_runtime_tools(self) -> dict[str, ToolDefinition]:
         return self._runtime_tools_cache.get(self._build_runtime_tools)
@@ -1097,6 +1152,162 @@ except Exception as exc:  # noqa: BLE001
             "mode": "daily",
             "daily": rows,
         }
+
+    async def _poke_user(self, arguments: dict[str, Any], event: Event) -> dict[str, Any]:
+        raw_target = arguments.get("user_id")
+        return await self.poke_user(
+            bot=_CURRENT_BOT.get(),
+            event=event,
+            target_user_id=raw_target,
+        )
+
+    async def poke_user(
+        self,
+        *,
+        bot: Any | None,
+        event: Event,
+        target_user_id: int | str | None = None,
+    ) -> dict[str, Any]:
+        active_bot = bot or _CURRENT_BOT.get() or self._resolve_connected_bot(event)
+        if active_bot is None:
+            raise RuntimeError("当前未连接到 QQ 网关，无法发送拍一拍")
+
+        raw_group_id = getattr(event, "group_id", None)
+        group_id = int(raw_group_id) if raw_group_id not in {None, "", 0} else None
+        sender_id = int(getattr(event, "user_id", 0) or 0)
+        if group_id is None:
+            target_qq = sender_id
+        else:
+            target_qq = self._parse_poke_target_qq(target_user_id, default_user_id=sender_id)
+
+        if target_qq <= 0:
+            raise ValueError("无法确定要拍一拍的目标 QQ 号")
+        self_id = int(getattr(active_bot, "self_id", 0) or 0)
+        if self_id > 0 and target_qq == self_id:
+            raise ValueError("小喵不能拍一拍自己喵")
+        if is_official_qq_bot(target_qq):
+            raise ValueError("不能拍一拍 QQ 官方机器人")
+
+        session_type = "group" if group_id is not None else "private"
+        session_id = group_id if group_id is not None else sender_id
+        cooldown_key = (session_type, session_id, target_qq)
+        now = time.monotonic()
+        self._prune_poke_cooldowns(now)
+        is_poke_notice = str(getattr(event, "message_id", "") or "").startswith("poke-")
+        if is_poke_notice and self._is_poke_back_loop_blocked(cooldown_key, now):
+            raise ValueError("最近已经回拍对方好几次了，这次先别继续互拍，直接用文字回应即可")
+        until = self._poke_cooldowns.get(cooldown_key, 0.0)
+        if now < until:
+            remain = max(1, int(until - now + 0.99))
+            raise ValueError(f"刚刚拍过 {target_qq} 了，请 {remain} 秒后再拍")
+
+        await self._call_poke_api(active_bot, user_id=target_qq, group_id=group_id)
+        self._poke_cooldowns[cooldown_key] = now + self.poke_cooldown_seconds
+        if is_poke_notice:
+            self._record_poke_back(cooldown_key, now)
+        logger.info(
+            "👆 已发送 QQ 拍一拍: session=%s:%s target=%s",
+            session_type,
+            session_id,
+            target_qq,
+        )
+        return {
+            "session_type": session_type,
+            "group_id": group_id,
+            "target_user_id": target_qq,
+        }
+
+    @staticmethod
+    def _parse_poke_target_qq(raw_target: int | str | None, *, default_user_id: int) -> int:
+        if raw_target is None:
+            return default_user_id
+        if isinstance(raw_target, bool):
+            raise ValueError("无效的目标 QQ 号")
+        if isinstance(raw_target, int):
+            return raw_target if raw_target > 0 else default_user_id
+        text = str(raw_target).strip()
+        if not text or text.lower() in {"sender", "self", "user", "author"}:
+            return default_user_id
+        exact = re.fullmatch(r"\[?[@＠]?(\d{1,20})\]?", text)
+        if exact:
+            return int(exact.group(1))
+        match = re.search(r"\b(\d{5,20})\b", text)
+        if match:
+            return int(match.group(1))
+        raise ValueError("请提供目标群成员的纯数字 QQ 号（可从消息前缀 [昵称|QQ号] 获取）")
+
+    def _prune_poke_cooldowns(self, now: float) -> None:
+        if len(self._poke_cooldowns) <= 256:
+            return
+        expired = [key for key, until in self._poke_cooldowns.items() if now >= until]
+        for key in expired:
+            self._poke_cooldowns.pop(key, None)
+
+    def _prune_poke_back_tracking(self, now: float) -> None:
+        expired_cd = [
+            key for key, until in self._poke_back_cooldown_until.items() if now >= until
+        ]
+        for key in expired_cd:
+            self._poke_back_cooldown_until.pop(key, None)
+
+        cutoff = now - self.poke_back_window_seconds
+        stale: list[tuple[str, int, int]] = []
+        for key, timestamps in self._poke_back_history.items():
+            fresh = [ts for ts in timestamps if ts >= cutoff]
+            if fresh:
+                self._poke_back_history[key] = fresh[-8:]
+            else:
+                stale.append(key)
+        for key in stale:
+            self._poke_back_history.pop(key, None)
+
+        while len(self._poke_back_history) > self._poke_tracking_max_keys:
+            oldest_key = next(iter(self._poke_back_history))
+            self._poke_back_history.pop(oldest_key, None)
+
+    def _is_poke_back_loop_blocked(self, key: tuple[str, int, int], now: float) -> bool:
+        self._prune_poke_back_tracking(now)
+        if now < self._poke_back_cooldown_until.get(key, 0.0):
+            return True
+        entries = self._poke_back_history.get(key, [])
+        if len(entries) >= self.poke_back_max_per_window:
+            self._poke_back_cooldown_until[key] = now + self.poke_back_loop_cooldown_seconds
+            return True
+        return False
+
+    def _record_poke_back(self, key: tuple[str, int, int], now: float) -> None:
+        self._prune_poke_back_tracking(now)
+        entries = self._poke_back_history.setdefault(key, [])
+        entries.append(now)
+        if len(entries) > 8:
+            del entries[:-8]
+
+    @staticmethod
+    def _resolve_connected_bot(event: Event) -> Any | None:
+        self_id = str(getattr(event, "self_id", "") or "").strip()
+        try:
+            if self_id:
+                return nonebot.get_bot(self_id)
+            bots = nonebot.get_bots()
+            if bots:
+                return next(iter(bots.values()))
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    async def _call_poke_api(bot: Any, *, user_id: int, group_id: int | None) -> Any:
+        params: dict[str, Any] = {"user_id": int(user_id)}
+        if group_id is not None:
+            params["group_id"] = int(group_id)
+        try:
+            return await bot.call_api("send_poke", **params)
+        except ActionFailed as exc:
+            code = exc.info.get("retcode") if isinstance(getattr(exc, "info", None), dict) else None
+            if str(code) != "1404":
+                raise
+            fallback_action = "group_poke" if group_id is not None else "friend_poke"
+            return await bot.call_api(fallback_action, **params)
 
     @staticmethod
     def _strip_html(text: str) -> str:

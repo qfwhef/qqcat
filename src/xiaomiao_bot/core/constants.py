@@ -38,11 +38,25 @@ OFFICIAL_QQ_BOT_UIN_RANGES: tuple[tuple[int, int], ...] = (
     (3889000000, 3889999999),
 )
 
+# Known Tencent official service / notification accounts (e.g. QQ Game Center,
+# official service pushes, system notices) that should never trigger chat replies.
+OFFICIAL_QQ_SERVICE_UINS: frozenset[int] = frozenset(
+    {
+        10000,
+        1000000,
+        2632129500,  # 腾讯新闻
+        2747277822,  # QQ游戏中心
+        2909288299,  # QQ官方服务通知
+    }
+)
+
 
 def is_official_qq_bot(user_id: int | str | None) -> bool:
-    """Return True if user_id falls in Tencent's reserved official QQ bot UIN ranges."""
+    """Return True if user_id is a Tencent official QQ bot or service notification account."""
     try:
         uid = int(user_id or 0)
     except (TypeError, ValueError):
         return False
+    if uid in OFFICIAL_QQ_SERVICE_UINS:
+        return True
     return any(low <= uid <= high for low, high in OFFICIAL_QQ_BOT_UIN_RANGES)

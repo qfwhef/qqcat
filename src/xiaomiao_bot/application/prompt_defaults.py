@@ -12,8 +12,8 @@ DEFAULT_PROMPT_LOGIC_PRIVATE = """当前是私聊场景，请直接回复用户�
 DEFAULT_PROMPT_LOGIC_AT_ME = """当前是群聊且用户@了你，请直接回复用户。"""
 
 DEFAULT_PROMPT_LOGIC_POKE = """当前是群聊或私聊，用户拍了一下你。
-这视为一次主动互动，你必须回复。
-回复简短自然即可。"""
+这视为一次主动互动，请简短自然地回复对方。
+如果你看心情想回拍对方，可以调用 poke_user 工具拍回去（不用每次必拍，按情绪和上下文自然决定）。"""
 
 DEFAULT_PROMPT_LOGIC_GROUP = """当前是群聊场景，请结合上下文自然回复。"""
 

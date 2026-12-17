@@ -29,6 +29,7 @@ class ChatHandleResult:
 class GeneratedReply:
     text: str
     model: str
+    reply_to_message_id: str | None = None
 
 
 HistoryItem = dict[str, Any]

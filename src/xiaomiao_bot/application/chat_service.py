@@ -136,7 +136,8 @@ class ChatService:
             or getattr(event, "sub_type", "") != "poke"
         ):
             return False
-        if is_official_qq_bot(getattr(event, "user_id", 0)):
+        actor_id = int(getattr(event, "user_id", 0) or 0)
+        if is_official_qq_bot(actor_id) or actor_id == int(bot.self_id):
             return False
         return int(getattr(event, "target_id", 0) or 0) == int(bot.self_id)
 
@@ -201,6 +202,7 @@ class ChatService:
             )
             return ChatHandleResult()
 
+        is_private = self._is_private_event(event)
         is_at_me = self.parser.check_at_bot(bot, event)
         msg = await self.parser.parse_message(bot, event)
         msg = await enrich_reply_context(bot, event, msg)
@@ -212,14 +214,16 @@ class ChatService:
             is_at_me,
             msg[:200],
         )
-        if is_at_me and "@小喵" not in msg:
-            msg = "@小喵" if not msg else f"@小喵 {msg}".strip()
-        if not msg and not is_at_me:
-            logger.info("ℹ️ 消息解析后为空且未@机器人，跳过处理")
+        if not msg and (is_private or not is_at_me):
+            logger.info("ℹ️ 消息解析后为空（系统/卡片通知或无有效内容），跳过处理")
             return ChatHandleResult()
+        if not is_private and is_at_me and "@小喵" not in msg:
+            msg = "@小喵" if not msg else f"@小喵 {msg}".strip()
 
         user_name = self.parser.get_user_name(event)
-        command_msg = self._strip_leading_bot_mention(msg)
+        command_msg = self._strip_leading_bot_mention(
+            self._strip_leading_reply_prefix(self._strip_leading_bot_mention(msg))
+        )
         cmd, args = self.command_service.parse_command(command_msg)
         if cmd:
             if cmd in {"image", "img", "生图", "画图"}:
@@ -232,6 +236,8 @@ class ChatService:
                 )
             if cmd in {"export", "导出", "导出记录"}:
                 return await self._handle_export_command(bot, event, args)
+            if cmd in {"poke", "拍", "拍一拍", "戳", "戳一戳"}:
+                return await self._handle_poke_command(bot, event, args)
             try:
                 reply = await self.run_in_session_queue(
                     event, lambda: self.command_service.execute(event, cmd, args), coalesce=False,
@@ -286,12 +292,25 @@ class ChatService:
             if not await self._should_continue_ai_reply(event):
                 return ChatHandleResult()
             reply = await self.ai_service.process_message(
-                event, msg, user_name, is_at_me, stored_message=stored,
+                event,
+                msg,
+                user_name,
+                is_at_me,
+                stored_message=stored,
                 should_continue=lambda: self._should_continue_ai_reply(event),
+                bot=bot,
             )
             if not reply or not await self._should_continue_ai_reply(event):
                 return ChatHandleResult()
-            messages = [m for m in self._build_reply_messages(event, reply.text) if m]
+            messages = [
+                m
+                for m in self._build_reply_messages(
+                    event,
+                    reply.text,
+                    reply_to_message_id=reply.reply_to_message_id,
+                )
+                if m
+            ]
 
             def confirmed() -> None:
                 self._remember_group_auto_reply(event, is_at_me)
@@ -328,6 +347,21 @@ class ChatService:
                 urls.append(normalized)
         if urls:
             self.image_cache_store.schedule_cache_urls(urls, session_type=session_type)
+
+    @staticmethod
+    def _strip_leading_reply_prefix(msg: str) -> str:
+        text = (msg or "").lstrip()
+        if not text.startswith("[回复消息"):
+            return text
+        depth = 0
+        for idx, ch in enumerate(text):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    return text[idx + 1 :].lstrip()
+        return text
 
     @staticmethod
     def _strip_leading_bot_mention(msg: str) -> str:
@@ -523,7 +557,7 @@ class ChatService:
             context_msg = f"[{timestamp}][{actor_name}]: {poke_text}"
 
         sleeping, enabled, _ = await run_blocking(self.session_store.chat_settings, synthetic_event)
-        if sleeping or not enabled or target_id != int(bot.self_id):
+        if sleeping or not enabled or target_id != int(bot.self_id) or actor_id == int(bot.self_id):
             await run_blocking(
                 self.session_store.append_user_message, synthetic_event, context_msg, is_at_bot=False,
             )
@@ -537,9 +571,18 @@ class ChatService:
             False,
             is_poke=True,
             should_continue=lambda: self._should_continue_ai_reply(synthetic_event),
+            bot=bot,
         )
         if reply and await self._should_continue_ai_reply(synthetic_event):
-            messages = [m for m in self._build_reply_messages(synthetic_event, reply.text) if m]
+            messages = [
+                m
+                for m in self._build_reply_messages(
+                    synthetic_event,
+                    reply.text,
+                    reply_to_message_id=reply.reply_to_message_id,
+                )
+                if m
+            ]
             if messages:
                 await deliver_reply(
                     self.session_store, synthetic_event, messages, reply.model,
@@ -547,11 +590,18 @@ class ChatService:
                 )
         return ChatHandleResult()
 
-    def _build_reply_messages(self, event: Event, reply_content: str) -> list[Message]:
+    def _build_reply_messages(
+        self,
+        event: Event,
+        reply_content: str,
+        *,
+        reply_to_message_id: str | None = None,
+    ) -> list[Message]:
         messages = build_text_messages(
             reply_content,
             max_chars=settings.qq_message_chunk_chars,
             parse_at=not self._is_private_event(event),
+            reply_to_message_id=reply_to_message_id,
         )
         if len(messages) > 1:
             logger.info(
@@ -569,6 +619,81 @@ class ChatService:
         if self.admin_auth_service is not None:
             return self.admin_auth_service.is_admin_user(user_id)
         return user_id == int(settings.admin_uid or 0)
+
+    async def _handle_poke_command(
+        self,
+        bot: Bot,
+        event: Event,
+        args: str | None,
+    ) -> ChatHandleResult:
+        if not await run_blocking(self.ai_service.tools.is_tool_enabled, "poke_user"):
+            return ChatHandleResult(
+                should_finish=True,
+                finish_text="拍一拍功能已在后台关闭。",
+            )
+        target_qq = self._extract_poke_command_target(bot, event, args)
+        try:
+            await self.ai_service.tools.poke_user(
+                bot=bot,
+                event=event,
+                target_user_id=target_qq,
+            )
+        except ValueError as exc:
+            return ChatHandleResult(should_finish=True, finish_text=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            logger.error("执行拍一拍命令失败: target=%s error=%s", target_qq, exc)
+            return ChatHandleResult(
+                should_finish=True,
+                finish_text="拍一拍失败了，请稍后再试。",
+            )
+        return ChatHandleResult()
+
+    def _extract_poke_command_target(
+        self,
+        bot: Bot,
+        event: Event,
+        args: str | None,
+    ) -> int | str | None:
+        sender_id = int(getattr(event, "user_id", 0) or 0)
+        if self._is_private_event(event):
+            return sender_id
+
+        self_id_str = str(getattr(bot, "self_id", "") or "")
+        for segment in getattr(event, "message", []) or []:
+            if getattr(segment, "type", "") != "at":
+                continue
+            data = getattr(segment, "data", {}) or {}
+            qq = str(data.get("qq") or "").strip()
+            if qq.isdigit() and qq != self_id_str:
+                return int(qq)
+
+        if args:
+            match = re.search(r"(\d{5,20})", args)
+            if match:
+                return int(match.group(1))
+            if args.strip().isdigit():
+                return int(args.strip())
+
+        reply_obj = getattr(event, "reply", None)
+        if reply_obj is not None:
+            sender = (
+                reply_obj.get("sender")
+                if isinstance(reply_obj, dict)
+                else getattr(reply_obj, "sender", None)
+            ) or {}
+            replied_uid = (
+                sender.get("user_id")
+                if isinstance(sender, dict)
+                else getattr(sender, "user_id", None)
+            )
+            try:
+                replied_int = int(replied_uid or 0)
+                if replied_int > 0 and str(replied_int) != self_id_str:
+                    return replied_int
+            except Exception:
+                pass
+
+        return sender_id
 
     async def _handle_export_command(
         self,

@@ -14,7 +14,7 @@ from typing import Any
 from nonebot.adapters.onebot.v11 import Event, GroupMessageEvent
 from openai import APIStatusError, AsyncOpenAI, RateLimitError
 
-from ..adapters.onebot import MessageParser
+from ..adapters.onebot import MessageParser, is_valid_platform_message_id
 from ..application.prompt_defaults import (
     DEFAULT_PROMPT_BASE,
     DEFAULT_PROMPT_LOGIC_AT_ME,
@@ -36,6 +36,7 @@ from ..core.constants import (
     CFG_PROMPT_LOGIC_POKE,
     CFG_PROMPT_LOGIC_PRIVATE,
     CFG_PROMPT_SUMMARY_SYSTEM,
+    is_official_qq_bot,
 )
 from ..core.logging import get_logger
 from ..domain.models import GeneratedReply
@@ -172,6 +173,8 @@ class AIService:
         _ = is_poke
         runtime_tool_names = self.tools.get_runtime_tool_names()
         allowed = {name for name in runtime_tool_names if not name.startswith("mcp_")}
+        if str(getattr(event, "message_id", "") or "").startswith("task-"):
+            allowed.discard("poke_user")
         text = context_msg.lower()
 
         def allow_mcp_server(server_name: str) -> None:
@@ -337,6 +340,7 @@ class AIService:
         is_poke: bool = False,
         should_continue: Callable[[], Awaitable[bool]] | None = None,
         stored_message: tuple[int, str] | None = None,
+        bot: Any | None = None,
     ) -> GeneratedReply | None:
         is_private = self._is_private_event(event)
         direct_image_urls = self.parser.extract_image_urls(event)
@@ -355,6 +359,13 @@ class AIService:
         if context is None:
             return None
         history, summary = context
+        quote_catalog, quote_ref_map, default_reply_id = await self._build_quote_context(
+            event,
+            context_msg=context_msg,
+            user_name=user_name,
+            is_private=is_private,
+            is_poke=is_poke,
+        )
         await self.maybe_summarize_memory(event)
         use_model = (self.runtime_config_store.get_vision_model() if prepared_image_urls
                      else self.runtime_config_store.get_text_model())
@@ -373,6 +384,9 @@ class AIService:
                     summary=summary,
                     context_msg=context_msg,
                     allowed_tool_names=allowed_tool_names,
+                    quote_catalog=quote_catalog,
+                    is_private=is_private,
+                    default_reply_enabled=bool(default_reply_id),
                 ),
             }
         ]
@@ -458,6 +472,7 @@ class AIService:
                     request_messages,
                     event,
                     allowed_tool_names=allowed_tool_names,
+                    bot=bot,
                 )
                 if not executed:
                     break
@@ -486,7 +501,12 @@ class AIService:
                         allowed_tool_names=allowed_tool_names,
                     )
 
-            reply_content = self._extract_content(response.choices[0].message)
+            raw_reply_content = self._extract_content(response.choices[0].message)
+            reply_content, reply_to_message_id = self._extract_quote_directive(
+                raw_reply_content,
+                quote_ref_map=quote_ref_map,
+                default_reply_id=default_reply_id,
+            )
             if should_continue is not None and not await should_continue():
                 logger.info("会话触发已更新，放弃旧AI回复写入和发送")
                 return None
@@ -507,7 +527,12 @@ class AIService:
                     request_excerpt=context_msg[:500],
                     allowed_tool_names=allowed_tool_names,
                 )
-                reply_content = self._extract_content(response.choices[0].message)
+                raw_reply_content = self._extract_content(response.choices[0].message)
+                reply_content, reply_to_message_id = self._extract_quote_directive(
+                    raw_reply_content,
+                    quote_ref_map=quote_ref_map,
+                    default_reply_id=default_reply_id,
+                )
                 if should_continue is not None and not await should_continue():
                     logger.info("会话触发已更新，放弃旧AI回滚回复写入和发送")
                     return None
@@ -533,7 +558,12 @@ class AIService:
                         message_row_id=user_message_row_id,
                         request_excerpt=context_msg[:500],
                     )
-                    reply_content = self._extract_content(fallback_response.choices[0].message)
+                    raw_reply_content = self._extract_content(fallback_response.choices[0].message)
+                    reply_content, reply_to_message_id = self._extract_quote_directive(
+                        raw_reply_content,
+                        quote_ref_map=quote_ref_map,
+                        default_reply_id=default_reply_id,
+                    )
                     if should_continue is not None and not await should_continue():
                         logger.info("会话触发已更新，放弃旧AI最终回复写入和发送")
                         return None
@@ -551,6 +581,7 @@ class AIService:
                         tool_name=tool_name,
                         arguments_json=json.dumps(params, ensure_ascii=False),
                         event=event,
+                        bot=bot,
                     )
                 else:
                     tool_result = {"ok": False, "tool": tool_name, "error": "该工具当前未按需开放"}
@@ -565,12 +596,18 @@ class AIService:
                     reply_content = self._render_tool_result(tool_name, tool_result.get("result", {}))
                 else:
                     reply_content = f"工具调用失败：{tool_result.get('error', 'unknown error')}"
+                reply_to_message_id = default_reply_id
 
             if should_continue is not None and not await should_continue():
                 logger.info("会话触发已更新，放弃旧AI工具结果写入和发送")
                 return None
-            logger.info("本次AI回复完成: active_model=%s allow_tools=%s", active_model, allow_tools)
-            return GeneratedReply(reply_content, active_model)
+            logger.info(
+                "本次AI回复完成: active_model=%s allow_tools=%s reply_to=%s",
+                active_model,
+                allow_tools,
+                reply_to_message_id or "",
+            )
+            return GeneratedReply(reply_content, active_model, reply_to_message_id=reply_to_message_id)
         except Exception as exc:
             logger.error("AI处理失败: %s", exc)
             raise
@@ -800,7 +837,36 @@ class AIService:
         summary: str,
         context_msg: str,
         allowed_tool_names: set[str] | None = None,
+        quote_catalog: str = "",
+        is_private: bool = False,
+        default_reply_enabled: bool = False,
     ) -> str:
+        quote_section = ""
+        if quote_catalog:
+            if is_private:
+                quote_policy = (
+                    "- 私聊默认不发送引用气泡；仅当你需要明确指代下方某条历史消息时，"
+                    "在回复最开头加上 `[quote:编号]`（例如 `[quote:2] 你刚问的这个...`），"
+                    "系统会自动发送 QQ 引用并剥离该标记。"
+                )
+            elif default_reply_enabled:
+                quote_policy = (
+                    "- 群聊默认会自动引用当前触发消息，正常直接回复即可（无需写任何标记，也无需再重复 [@当前说话人]）。\n"
+                    "- 如果你想专门引用下方某条历史消息来回应，可在回复最开头加上 `[quote:编号]`"
+                    "（例如 `[quote:1] 确实如此`），系统会自动引用那条消息并剥离该标记；"
+                    "如明确不想带引用气泡，可在开头写 `[quote:none]`。"
+                )
+            else:
+                quote_policy = (
+                    "- 如需针对下方某条历史消息回应，可在回复最开头加上 `[quote:编号]`"
+                    "（例如 `[quote:1] 确实如此`），系统会自动发送 QQ 引用并剥离该标记。"
+                )
+            quote_section = (
+                "\n\n【引用回复规则】\n"
+                f"{quote_policy}\n"
+                "- 严禁在回复正文中解释或暴露 `[quote:...]` 标记，不要编造不存在的编号。\n"
+                f"【近期可引用消息】\n{quote_catalog}"
+            )
         return (
             f"【长期记忆摘要】\n{self.format_summary_memory(summary)}\n\n"
             f"【会话场景】\n{logic_prompt}\n\n"
@@ -818,9 +884,141 @@ class AIService:
             "仅可使用下方列出的当前可用工具；"
             "如果工具列表发生变化，以当前列表为准；"
             "不要调用未列出的工具。\n\n"
-            f"【你能干什么】\n{self.format_allowed_tool_list(allowed_tool_names)}\n\n"
+            f"【你能干什么】\n{self.format_allowed_tool_list(allowed_tool_names)}"
+            f"{quote_section}\n\n"
             f"【此次用户消息】\n{context_msg}"
         )
+
+    async def _build_quote_context(
+        self,
+        event: Event,
+        *,
+        context_msg: str,
+        user_name: str,
+        is_private: bool,
+        is_poke: bool,
+    ) -> tuple[str, dict[str, str], str | None]:
+        raw_current_id = getattr(event, "message_id", None)
+        current_mid = (
+            str(raw_current_id).strip()
+            if not is_poke
+            and is_valid_platform_message_id(raw_current_id)
+            and not is_official_qq_bot(getattr(event, "user_id", 0))
+            else None
+        )
+        default_reply_id = current_mid if (not is_private and current_mid) else None
+
+        try:
+            recent_rows = await run_blocking(
+                self.session_store.get_recent_quotable_messages,
+                event,
+                limit=12,
+            )
+        except Exception:
+            recent_rows = []
+        if not isinstance(recent_rows, list):
+            recent_rows = []
+
+        entries: list[dict[str, str]] = []
+        seen_ids: set[str] = set()
+        for row in recent_rows:
+            if not isinstance(row, dict):
+                continue
+            mid = str(row.get("platform_message_id") or "").strip()
+            if not is_valid_platform_message_id(mid) or mid in seen_ids:
+                continue
+            if is_official_qq_bot(row.get("sender_user_id")):
+                continue
+            role = str(row.get("role") or "user")
+            if role == "assistant":
+                role_label = "小喵"
+                speaker = "小喵"
+            else:
+                role_label = "用户"
+                speaker = str(
+                    row.get("sender_card")
+                    or row.get("sender_nickname")
+                    or row.get("sender_user_id")
+                    or "群友"
+                ).strip()
+            excerpt = self._format_quote_excerpt(str(row.get("content_text") or ""))
+            seen_ids.add(mid)
+            entries.append(
+                {
+                    "mid": mid,
+                    "role_label": role_label,
+                    "speaker": speaker,
+                    "excerpt": excerpt,
+                }
+            )
+
+        if current_mid and current_mid not in seen_ids:
+            entries.append(
+                {
+                    "mid": current_mid,
+                    "role_label": "用户",
+                    "speaker": user_name or str(getattr(event, "user_id", "") or "用户"),
+                    "excerpt": self._format_quote_excerpt(context_msg),
+                }
+            )
+
+        entries = entries[-12:]
+        if not entries:
+            return "", {}, default_reply_id
+
+        lines: list[str] = []
+        quote_ref_map: dict[str, str] = {}
+        for idx, item in enumerate(entries, 1):
+            mid = item["mid"]
+            quote_ref_map[str(idx)] = mid
+            quote_ref_map[mid] = mid
+            current_tag = " (当前消息)" if current_mid and mid == current_mid else ""
+            lines.append(
+                f"#{idx} [{item['role_label']}] {item['speaker']}{current_tag}: {item['excerpt']}"
+            )
+        return "\n".join(lines), quote_ref_map, default_reply_id
+
+    @staticmethod
+    def _format_quote_excerpt(text: str) -> str:
+        cleaned = re.sub(
+            r"^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\]\[[^\]]+\]:\s*",
+            "",
+            text.strip(),
+        )
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) > 60:
+            cleaned = f"{cleaned[:60]}..."
+        return cleaned or "[非文本消息]"
+
+    @staticmethod
+    def _extract_quote_directive(
+        text: str,
+        *,
+        quote_ref_map: dict[str, str],
+        default_reply_id: str | None,
+    ) -> tuple[str, str | None]:
+        directive_re = re.compile(
+            r"^\s*(?:\[|【)\s*(?:quote|reply)\s*[:：]\s*#?([A-Za-z0-9_-]+)\s*(?:\]|】)\s*",
+            re.IGNORECASE,
+        )
+        remaining = text or ""
+        selected_id = default_reply_id
+        decided = False
+        while True:
+            match = directive_re.match(remaining)
+            if not match:
+                break
+            token = match.group(1).strip()
+            remaining = remaining[match.end() :]
+            if not decided:
+                lowered = token.lower()
+                if lowered in {"none", "null", "no", "off", "0"}:
+                    selected_id = None
+                    decided = True
+                elif token in quote_ref_map:
+                    selected_id = quote_ref_map[token]
+                    decided = True
+        return remaining.strip(), selected_id
 
     @staticmethod
     def _build_user_content(context_msg: str, image_urls: list[str]) -> str | list[dict[str, Any]]:
@@ -1137,6 +1335,7 @@ class AIService:
         event: Event,
         *,
         allowed_tool_names: set[str] | None = None,
+        bot: Any | None = None,
     ) -> bool:
         message = response.choices[0].message
         tool_calls = getattr(message, "tool_calls", None) or []
@@ -1169,6 +1368,7 @@ class AIService:
                     tool_name=tool_call.function.name,
                     arguments_json=tool_call.function.arguments,
                     event=event,
+                    bot=bot,
                 )
             else:
                 result = {"ok": False, "tool": tool_call.function.name, "error": "该工具当前未按需开放"}
@@ -1347,6 +1547,8 @@ class AIService:
 
     @staticmethod
     def _render_tool_result(tool_name: str, payload: dict[str, Any]) -> str:
+        if tool_name == "poke_user":
+            return "已经拍了一下对方喵~"
         if tool_name == "get_current_time":
             return f"现在时间是：{payload.get('human', '')}"
         if tool_name == "get_weather":

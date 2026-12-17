@@ -184,10 +184,16 @@ class SessionStore:
     def append_assistant_message(
         self, event: Event, content: str, *, model_name: str | None = None,
         platform_message_id: str | None = None, delivery: tuple[str, int] | None = None,
+        reply_to_message_id: str | None = None,
     ) -> int:
         scope = self.get_scope(event)
         row = self._build_assistant_message_row(
-            event, scope, content, model_name=model_name, platform_message_id=platform_message_id,
+            event,
+            scope,
+            content,
+            model_name=model_name,
+            platform_message_id=platform_message_id,
+            reply_to_message_id=reply_to_message_id,
         )
         row_id = self._insert_message_row(
             scope, row, display_name=self._scope_display_name(scope, event), delivery=delivery,
@@ -384,6 +390,41 @@ class SessionStore:
                 (memory.get("last_summary_message_id") or 0, current_id, limit),
             )
             return list(reversed(cursor.fetchall())), str(memory.get("summary_text") or "")
+
+    def get_recent_quotable_messages(
+        self,
+        event: Event,
+        *,
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        scope = self.get_scope(event)
+        table = self._message_table(scope)
+        if not table:
+            return []
+        safe_limit = max(1, min(int(limit), 30))
+        columns = "id, platform_message_id, role, sender_user_id, sender_nickname, content_text"
+        if scope.session_type == "group":
+            columns = (
+                "id, platform_message_id, role, sender_user_id, sender_nickname, sender_card, content_text"
+            )
+        rows = database.fetch_all(
+            f"""
+            SELECT {columns}
+            FROM (
+                SELECT {columns}
+                FROM {self._quoted_table_name(table)}
+                WHERE is_deleted=0
+                  AND role IN ('user', 'assistant')
+                  AND platform_message_id IS NOT NULL
+                  AND platform_message_id <> ''
+                ORDER BY id DESC
+                LIMIT %s
+            ) recent
+            ORDER BY id ASC
+            """,
+            (safe_limit,),
+        )
+        return list(rows)
 
     def summary_batch(
         self, event: Event, after: int, threshold: int, limit: int,
@@ -1224,9 +1265,27 @@ class SessionStore:
         *,
         model_name: str | None,
         platform_message_id: str | None,
+        reply_to_message_id: str | None = None,
     ) -> tuple[Any, ...]:
         created_at = datetime.now()
         message_type = self._detect_message_type(content)
+        quoted_platform_id = str(reply_to_message_id).strip() if reply_to_message_id else None
+        quoted_role = None
+        quoted_sender_user_id = None
+        quoted_sender_nickname = None
+        quoted_text = None
+        if quoted_platform_id:
+            db_row = self._find_message_by_platform_id(scope, quoted_platform_id)
+            if db_row:
+                quoted_role = db_row.get("role")
+                quoted_sender_user_id = db_row.get("sender_user_id")
+                quoted_sender_nickname = (
+                    db_row.get("sender_card")
+                    or db_row.get("sender_nickname")
+                    or ("小喵" if quoted_role == "assistant" else None)
+                )
+                quoted_text = db_row.get("content_text")
+        is_reply = 1 if quoted_platform_id else 0
         if scope.session_type == "group":
             return (
                 platform_message_id,
@@ -1239,12 +1298,12 @@ class SessionStore:
                 content,
                 None,
                 0,
-                0,
-                None,
-                None,
-                None,
-                None,
-                None,
+                is_reply,
+                quoted_platform_id,
+                quoted_role,
+                quoted_sender_user_id,
+                quoted_sender_nickname,
+                quoted_text,
                 None,
                 None,
                 model_name,
@@ -1259,12 +1318,12 @@ class SessionStore:
             message_type,
             content,
             None,
-            0,
-            None,
-            None,
-            None,
-            None,
-            None,
+            is_reply,
+            quoted_platform_id,
+            quoted_role,
+            quoted_sender_user_id,
+            quoted_sender_nickname,
+            quoted_text,
             None,
             None,
             model_name,
