@@ -20,6 +20,19 @@ from ..infrastructure.runtime_config_store import runtime_config_store
 logger = get_logger("会话存储")
 
 _SAFE_TABLE_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_INVISIBLE_NAME_CHARS = "\u200b\u200c\u200d\ufeff"
+
+
+def normalize_display_name(value: Any) -> str:
+    """Trim Unicode whitespace (including full-width spaces) and zero-width chars."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    while text and (text[0].isspace() or text[0] in _INVISIBLE_NAME_CHARS):
+        text = text[1:]
+    while text and (text[-1].isspace() or text[-1] in _INVISIBLE_NAME_CHARS):
+        text = text[:-1]
+    return text
 
 
 class SessionStore:
@@ -185,6 +198,9 @@ class SessionStore:
         self, event: Event, content: str, *, model_name: str | None = None,
         platform_message_id: str | None = None, delivery: tuple[str, int] | None = None,
         reply_to_message_id: str | None = None,
+        sender_user_id: int | None = None,
+        sender_nickname: str | None = None,
+        sender_card: str | None = None,
     ) -> int:
         scope = self.get_scope(event)
         row = self._build_assistant_message_row(
@@ -194,6 +210,9 @@ class SessionStore:
             model_name=model_name,
             platform_message_id=platform_message_id,
             reply_to_message_id=reply_to_message_id,
+            sender_user_id=sender_user_id,
+            sender_nickname=sender_nickname,
+            sender_card=sender_card,
         )
         row_id = self._insert_message_row(
             scope, row, display_name=self._scope_display_name(scope, event), delivery=delivery,
@@ -390,6 +409,63 @@ class SessionStore:
                 (memory.get("last_summary_message_id") or 0, current_id, limit),
             )
             return list(reversed(cursor.fetchall())), str(memory.get("summary_text") or "")
+
+    def get_latest_sender_display_name(
+        self,
+        *,
+        session_type: str,
+        session_id: int,
+        user_id: int,
+    ) -> str | None:
+        """Return the latest non-blank sender name/card from regular chat messages."""
+        uid = int(user_id or 0)
+        if uid <= 0:
+            return None
+        table_name = self.get_message_table_name(session_type, int(session_id))
+        if not table_name:
+            return None
+        quoted = self._quoted_table_name(table_name)
+        if session_type == "group":
+            rows = database.fetch_all(
+                f"""
+                SELECT sender_card, sender_nickname
+                FROM {quoted}
+                WHERE sender_user_id=%s
+                  AND is_deleted=0
+                  AND role IN ('user', 'assistant')
+                  AND (platform_message_id IS NULL
+                       OR (platform_message_id NOT LIKE %s AND platform_message_id NOT LIKE %s))
+                ORDER BY created_at DESC, id DESC
+                LIMIT 10
+                """,
+                (uid, "poke-%", "task-%"),
+            )
+            for row in rows:
+                name = normalize_display_name(row.get("sender_card")) or normalize_display_name(
+                    row.get("sender_nickname")
+                )
+                if name:
+                    return name
+            return None
+        rows = database.fetch_all(
+            f"""
+            SELECT sender_nickname
+            FROM {quoted}
+            WHERE sender_user_id=%s
+              AND is_deleted=0
+              AND role IN ('user', 'assistant')
+              AND (platform_message_id IS NULL
+                   OR (platform_message_id NOT LIKE %s AND platform_message_id NOT LIKE %s))
+            ORDER BY created_at DESC, id DESC
+            LIMIT 10
+            """,
+            (uid, "poke-%", "task-%"),
+        )
+        for row in rows:
+            name = normalize_display_name(row.get("sender_nickname"))
+            if name and name != "定时任务":
+                return name
+        return None
 
     def get_recent_quotable_messages(
         self,
@@ -1266,6 +1342,9 @@ class SessionStore:
         model_name: str | None,
         platform_message_id: str | None,
         reply_to_message_id: str | None = None,
+        sender_user_id: int | None = None,
+        sender_nickname: str | None = None,
+        sender_card: str | None = None,
     ) -> tuple[Any, ...]:
         created_at = datetime.now()
         message_type = self._detect_message_type(content)
@@ -1286,13 +1365,16 @@ class SessionStore:
                 )
                 quoted_text = db_row.get("content_text")
         is_reply = 1 if quoted_platform_id else 0
+        norm_sender_uid = int(sender_user_id) if sender_user_id not in {None, ""} else None
+        norm_sender_nick = normalize_display_name(sender_nickname) or None
+        norm_sender_card = normalize_display_name(sender_card) or None
         if scope.session_type == "group":
             return (
                 platform_message_id,
                 self._get_group_name(event),
-                None,
-                None,
-                None,
+                norm_sender_uid,
+                norm_sender_nick,
+                norm_sender_card,
                 "assistant",
                 message_type,
                 content,
@@ -1312,8 +1394,8 @@ class SessionStore:
         return (
             platform_message_id,
             self._get_user_nickname(event),
-            None,
-            None,
+            norm_sender_uid,
+            norm_sender_nick,
             "assistant",
             message_type,
             content,

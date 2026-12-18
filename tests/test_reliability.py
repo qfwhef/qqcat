@@ -1,6 +1,7 @@
 """Exercise real application methods without a live model, QQ or database."""
 
 import asyncio
+import json
 import time
 import unittest
 from datetime import datetime, timedelta
@@ -18,10 +19,16 @@ from xiaomiao_bot.application import scheduled_task_service as scheduler
 from xiaomiao_bot.application.ai_service import AIService
 from xiaomiao_bot.application.chat_service import ChatService
 from xiaomiao_bot.application.command_service import CommandService
-from xiaomiao_bot.application.delivery import MissingReceipt, deliver_reply, is_bot_ready
+from xiaomiao_bot.application.delivery import (
+    MissingReceipt,
+    clear_bot_sender_cache,
+    deliver_reply,
+    is_bot_ready,
+    resolve_bot_sender,
+)
 from xiaomiao_bot.domain.models import GeneratedReply, SummaryState
 from xiaomiao_bot.infrastructure.runtime_config_store import RuntimeConfigStore
-from xiaomiao_bot.infrastructure.session_store import SessionStore
+from xiaomiao_bot.infrastructure.session_store import SessionStore, normalize_display_name
 from xiaomiao_bot.tools.registry import ToolRegistry
 
 
@@ -31,11 +38,13 @@ def api_error(message, status=400):
 
 
 def make_ai():
+    clear_bot_sender_cache()
     store = Mock(spec=SessionStore)
     store.get_scope = SessionStore.get_scope
     store.chat_settings.return_value = False, True, 100
     store.append_user_message.side_effect = lambda event, *args, **kwargs: event.message_id
     store.get_chat_context.return_value = ([], "memory")
+    store.get_latest_sender_display_name.return_value = None
     runtime = Mock()
     runtime.get_runtime_snapshot.return_value = {
         "enable_thinking": True,
@@ -310,6 +319,8 @@ class PokeAndQuoteTests(unittest.IsolatedAsyncioTestCase):
         registry.poke_back_max_per_window = 3
         registry.poke_back_loop_cooldown_seconds = 180.0
         registry._poke_tracking_max_keys = 512
+        registry._poke_echo_waiters = {}
+        registry.poke_echo_timeout_seconds = 0.0
         registry._register_builtin_tools()
         registry._get_runtime_tools = lambda: dict(registry._builtin_tools)
         return registry
@@ -611,6 +622,210 @@ class PokeAndQuoteTests(unittest.IsolatedAsyncioTestCase):
             bot.call_api.await_args_list[-1].kwargs,
             {"user_id": 777888, "group_id": 666},
         )
+
+    async def test_poke_back_echo_joins_tool_context_and_history_as_assistant(self):
+        ai = make_ai()
+        ai.tools = self._make_registry()
+        ai.tools.poke_echo_timeout_seconds = 0.5
+        ai.runtime_config_store.get_bool.return_value = True
+        service = ChatService(ai.parser, ai.session_store, Mock(), ai)
+        echo_tasks: list[asyncio.Task[object]] = []
+
+        async def fake_call_api(action: str, **kwargs):
+            self.assertEqual(action, "send_poke")
+            echo_notice = Obj(
+                notice_type="notify",
+                sub_type="poke",
+                user_id=999888,
+                target_id=kwargs["user_id"],
+                group_id=kwargs.get("group_id"),
+                raw_info=[
+                    {"type": "qq", "uid": "999888"},
+                    {"type": "nor", "txt": "捏了捏"},
+                    {"type": "qq", "uid": str(kwargs["user_id"])},
+                    {"type": "nor", "txt": "的小肚子"},
+                ],
+            )
+            echo_tasks.append(asyncio.create_task(service.handle_poke_event(bot, echo_notice)))
+            return None
+
+        bot = Obj(
+            self_id="999888",
+            call_api=AsyncMock(side_effect=fake_call_api),
+            send=AsyncMock(return_value={"message_id": 3101}),
+            get_group_member_info=AsyncMock(
+                side_effect=lambda group_id, user_id, no_cache=False: (
+                    {"card": "啾比啾比"} if user_id == 999888 else {"card": "Alice"}
+                )
+            ),
+        )
+        poke_back_call = Obj(
+            id="call_echo_1",
+            type="function",
+            function=Obj(name="poke_user", arguments="{}"),
+        )
+        captured_round_messages: list[list[dict[str, object]]] = []
+
+        async def fake_completion(event, messages, **kwargs):
+            captured_round_messages.append([dict(m) for m in messages])
+            if kwargs.get("stage") == "chat":
+                return Obj(choices=[Obj(message=Obj(content="", tool_calls=[poke_back_call]))])
+            # Let the concurrent echo handler finish persisting before the instant mock reply is delivered.
+            await asyncio.gather(*echo_tasks)
+            return Obj(choices=[Obj(message=Obj(content="嘿嘿捏到小肚子啦喵", tool_calls=[]))])
+
+        ai._create_completion_with_audit = AsyncMock(side_effect=fake_completion)
+        write_order: list[str] = []
+        ai.session_store.append_tool_message.side_effect = (
+            lambda *args, **kwargs: write_order.append(f"tool:{kwargs.get('tool_name')}")
+        )
+        ai.session_store.append_assistant_message.side_effect = (
+            lambda event, content, **kwargs: write_order.append(f"assistant:{content}")
+        )
+        incoming_poke = Obj(
+            notice_type="notify",
+            sub_type="poke",
+            user_id=123456,
+            target_id=999888,
+            group_id=666,
+            raw_info=[],
+        )
+        await service.handle_poke_event(bot, incoming_poke)
+        await asyncio.gather(*echo_tasks)
+
+        self.assertEqual(len(captured_round_messages), 2)
+        tool_msg = captured_round_messages[1][-1]
+        self.assertEqual(tool_msg["role"], "tool")
+        tool_payload = json.loads(str(tool_msg["content"]))
+        self.assertTrue(tool_payload["ok"])
+        self.assertEqual(
+            tool_payload["result"],
+            {
+                "session_type": "group",
+                "group_id": 666,
+                "target_user_id": 123456,
+                "echo_received": True,
+                "poke_text": "“小喵”捏了捏“Alice”的小肚子",
+                "target_name": "Alice",
+                "action": "捏了捏",
+                "suffix": "的小肚子",
+            },
+        )
+        # Self-poke echo is persisted after tool row (no race) as assistant with persona text & real bot sender.
+        ai.session_store.append_user_message.assert_called_once()
+        self.assertEqual(
+            write_order,
+            [
+                "tool:poke_user",
+                "assistant:[拍一拍] “小喵”捏了捏“Alice”的小肚子",
+                "assistant:嘿嘿捏到小肚子啦喵",
+            ],
+        )
+        echo_kwargs = ai.session_store.append_assistant_message.call_args_list[0].kwargs
+        reply_kwargs = ai.session_store.append_assistant_message.call_args_list[1].kwargs
+        self.assertEqual(echo_kwargs["sender_user_id"], 999888)
+        self.assertEqual(echo_kwargs["sender_nickname"], "啾比啾比")
+        self.assertEqual(echo_kwargs["sender_card"], "啾比啾比")
+        self.assertEqual(reply_kwargs["sender_user_id"], 999888)
+        self.assertEqual(reply_kwargs["sender_card"], "啾比啾比")
+        self.assertEqual(ai.tools._poke_echo_waiters, {})
+
+        # Private self-poke echo (unclaimed) routes to the peer's session and records bot's cached real nickname.
+        ai.session_store.append_assistant_message.reset_mock()
+        private_echo = Obj(
+            notice_type="notify",
+            sub_type="poke",
+            user_id=999888,
+            target_id=123456,
+            group_id=None,
+            raw_info=[
+                {"type": "qq", "uid": "999888"},
+                {"type": "nor", "txt": "拍了拍"},
+                {"type": "qq", "uid": "123456"},
+            ],
+        )
+        await service.handle_poke_event(bot, private_echo)
+        ai.session_store.append_assistant_message.assert_called_once()
+        priv_event, priv_text = ai.session_store.append_assistant_message.call_args.args[:2]
+        priv_kwargs = ai.session_store.append_assistant_message.call_args.kwargs
+        self.assertEqual(SessionStore.get_scope(priv_event).session_type, "private")
+        self.assertEqual(SessionStore.get_scope(priv_event).session_id, 123456)
+        self.assertEqual(priv_event.sender.nickname, "123456")
+        self.assertEqual(priv_text, "[拍一拍] “小喵”拍了拍“123456”")
+        self.assertEqual(priv_kwargs["sender_user_id"], 999888)
+        self.assertEqual(priv_kwargs["sender_nickname"], "啾比啾比")
+
+    async def test_poke_name_normalization_and_history_fallback(self):
+        ai = make_ai()
+        service = ChatService(ai.parser, ai.session_store, Mock(), ai)
+        event = Obj(group_id=666, user_id=123456)
+
+        self.assertEqual(normalize_display_name("\u3000\u3000"), "")
+        self.assertEqual(normalize_display_name(" \u200b群名片A\ufeff "), "群名片A")
+
+        # 1. Empty card + full-width space nickname falls back to recent group history card.
+        ai.session_store.get_latest_sender_display_name.return_value = "群名片A"
+        bot_blank = Obj(
+            self_id="999888",
+            get_group_member_info=AsyncMock(return_value={"card": "", "nickname": "\u3000\u3000"}),
+        )
+        self.assertEqual(await service._resolve_poke_name(bot_blank, event, 123456), "群名片A")
+
+        # 2. Empty card + raw nickname prefers recent group history card (e.g. 0xFE7_3 missing card).
+        ai.session_store.get_latest_sender_display_name.return_value = "群名片B"
+        bot_nick_only = Obj(
+            self_id="999888",
+            get_group_member_info=AsyncMock(return_value={"card": "", "nickname": "原昵称B"}),
+        )
+        self.assertEqual(await service._resolve_poke_name(bot_nick_only, event, 234567), "群名片B")
+
+        # 3. Without history, falls back to non-blank nickname; blank nickname falls back to QQ.
+        ai.session_store.get_latest_sender_display_name.return_value = None
+        self.assertEqual(await service._resolve_poke_name(bot_nick_only, event, 234567), "原昵称B")
+        self.assertEqual(await service._resolve_poke_name(bot_blank, event, 123456), "123456")
+
+        # 4. Non-blank gateway card wins immediately without consulting history.
+        ai.session_store.get_latest_sender_display_name.reset_mock()
+        bot_card = Obj(
+            self_id="999888",
+            get_group_member_info=AsyncMock(return_value={"card": "新名片", "nickname": "旧昵称"}),
+        )
+        self.assertEqual(await service._resolve_poke_name(bot_card, event, 123456), "新名片")
+        ai.session_store.get_latest_sender_display_name.assert_not_called()
+
+        # 5. resolve_bot_sender ignores qq-gateway placeholder nickname 'QQBot'.
+        clear_bot_sender_cache()
+        priv_bot = Obj(
+            self_id="999888",
+            get_login_info=AsyncMock(return_value={"user_id": 999888, "nickname": "QQBot"}),
+        )
+        uid, nick, card = await resolve_bot_sender(priv_bot, session_type="private", session_id=123, store=ai.session_store)
+        self.assertEqual((uid, nick, card), (999888, None, None))
+
+    async def test_poke_echo_timeout_and_slash_command_skip_wait(self):
+        registry = self._make_registry()
+        registry.poke_echo_timeout_seconds = 0.02
+        bot = Obj(self_id="999888", call_api=AsyncMock(return_value=None))
+        group_event = Obj(group_id=666, user_id=123456, self_id="999888")
+
+        res = await registry.execute("poke_user", '{"user_id": "222333"}', group_event, bot=bot)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["result"]["echo_received"])
+        self.assertNotIn("poke_text", res["result"])
+        self.assertEqual(registry._poke_echo_waiters, {})
+
+        # wait_for_echo=False (used by /poke command) skips waiting even with a huge timeout.
+        registry.poke_echo_timeout_seconds = 30.0
+        started = time.monotonic()
+        cmd_res = await registry.poke_user(
+            bot=bot,
+            event=group_event,
+            target_user_id=333444,
+            wait_for_echo=False,
+        )
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertFalse(cmd_res["echo_received"])
+        self.assertEqual(registry._poke_echo_waiters, {})
 
     async def test_filters_official_service_accounts_and_empty_private_notifications(self):
         ai = make_ai()

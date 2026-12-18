@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 from uuid import uuid4
@@ -14,9 +15,133 @@ from nonebot.adapters.onebot.v11.exception import ActionFailed
 from ..adapters.onebot.message_renderer import is_valid_platform_message_id, strip_reply_segment
 from ..core.async_blocking import run_blocking
 from ..core.logging import get_logger
-from ..infrastructure.session_store import SessionStore
+from ..infrastructure.session_store import SessionStore, normalize_display_name
 
 logger = get_logger("消息投递")
+_BOT_SENDER_CACHE_TTL_SECONDS = 300.0
+_BOT_SENDER_CACHE_MAX_KEYS = 1024
+_BOT_SENDER_CACHE: dict[tuple[int, str, int], tuple[float, int, str | None, str | None]] = {}
+_BOT_GLOBAL_NICKNAME: dict[int, str] = {}
+_PLACEHOLDER_BOT_NICKNAMES = frozenset({"QQBot"})
+
+
+def clear_bot_sender_cache() -> None:
+    """Clear in-memory bot identity cache (primarily for tests)."""
+    _BOT_SENDER_CACHE.clear()
+    _BOT_GLOBAL_NICKNAME.clear()
+
+
+def bot_sender_kwargs(
+    sender_user_id: int | None,
+    sender_nickname: str | None,
+    sender_card: str | None,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    if sender_user_id is not None:
+        kwargs["sender_user_id"] = sender_user_id
+    if sender_nickname:
+        kwargs["sender_nickname"] = sender_nickname
+    if sender_card:
+        kwargs["sender_card"] = sender_card
+    return kwargs
+
+
+async def _lookup_stored_display_name(
+    store: SessionStore | None,
+    *,
+    session_type: str,
+    session_id: int,
+    user_id: int,
+) -> str:
+    if store is None or session_id <= 0 or user_id <= 0:
+        return ""
+    try:
+        value = await run_blocking(
+            store.get_latest_sender_display_name,
+            session_type=session_type,
+            session_id=int(session_id),
+            user_id=int(user_id),
+        )
+    except Exception:
+        return ""
+    return normalize_display_name(value) if isinstance(value, str) else ""
+
+
+async def resolve_bot_sender(
+    bot: Any | None,
+    *,
+    session_type: str,
+    session_id: int,
+    store: SessionStore | None = None,
+) -> tuple[int | None, str | None, str | None]:
+    """Resolve the bot's real QQ nickname/group card with a short TTL cache."""
+    if bot is None:
+        return None, None, None
+    try:
+        self_id = int(getattr(bot, "self_id", 0) or 0)
+    except (TypeError, ValueError):
+        return None, None, None
+    if self_id <= 0:
+        return None, None, None
+
+    sid = int(session_id or 0)
+    cache_key = (self_id, session_type, sid)
+    now = time.monotonic()
+    cached = _BOT_SENDER_CACHE.get(cache_key)
+    if cached is not None and now - cached[0] <= _BOT_SENDER_CACHE_TTL_SECONDS:
+        return cached[1], cached[2], cached[3]
+
+    if session_type == "group" and sid > 0:
+        card = ""
+        nickname = ""
+        getter = getattr(bot, "get_group_member_info", None)
+        if callable(getter):
+            try:
+                info = await asyncio.wait_for(
+                    getter(group_id=sid, user_id=self_id, no_cache=False),
+                    timeout=2.0,
+                )
+                if isinstance(info, Mapping):
+                    card = normalize_display_name(info.get("card"))
+                    nickname = normalize_display_name(info.get("nickname"))
+            except Exception:
+                pass
+        if not card:
+            card = await _lookup_stored_display_name(
+                store, session_type="group", session_id=sid, user_id=self_id,
+            )
+        display_nick = nickname or card or None
+        display_card = card or nickname or None
+        if display_nick and display_nick not in _PLACEHOLDER_BOT_NICKNAMES:
+            _BOT_GLOBAL_NICKNAME[self_id] = display_nick
+        if display_nick or display_card:
+            if len(_BOT_SENDER_CACHE) >= _BOT_SENDER_CACHE_MAX_KEYS:
+                _BOT_SENDER_CACHE.clear()
+            _BOT_SENDER_CACHE[cache_key] = (now, self_id, display_nick, display_card)
+        return self_id, display_nick, display_card
+
+    nick = _BOT_GLOBAL_NICKNAME.get(self_id, "")
+    if not nick:
+        login_getter = getattr(bot, "get_login_info", None)
+        if callable(login_getter):
+            try:
+                info = await asyncio.wait_for(login_getter(), timeout=2.0)
+                if isinstance(info, Mapping):
+                    candidate = normalize_display_name(info.get("nickname"))
+                    if candidate and candidate not in _PLACEHOLDER_BOT_NICKNAMES and candidate != str(self_id):
+                        nick = candidate
+            except Exception:
+                pass
+    if not nick:
+        nick = await _lookup_stored_display_name(
+            store, session_type="private", session_id=sid, user_id=self_id,
+        )
+    if nick:
+        _BOT_GLOBAL_NICKNAME[self_id] = nick
+        if len(_BOT_SENDER_CACHE) >= _BOT_SENDER_CACHE_MAX_KEYS:
+            _BOT_SENDER_CACHE.clear()
+        _BOT_SENDER_CACHE[cache_key] = (now, self_id, nick, None)
+    return self_id, nick or None, None
 
 
 class MissingReceipt(RuntimeError):
@@ -67,10 +192,21 @@ async def deliver_reply(
     *,
     image_description: str | None = None,
     on_first_confirmed: Callable[[], None] | None = None,
+    bot: Any | None = None,
 ) -> None:
     chunks = [message for message in messages if message]
     if not chunks:
         raise ValueError("没有可发送的消息段")
+    sender_kwargs: dict[str, Any] = {}
+    if bot is not None and event is not None:
+        scope = SessionStore.get_scope(event)
+        sender_uid, sender_nick, sender_card = await resolve_bot_sender(
+            bot,
+            session_type=scope.session_type,
+            session_id=scope.session_id,
+            store=store,
+        )
+        sender_kwargs = bot_sender_kwargs(sender_uid, sender_nick, sender_card)
     reply_id = uuid4().hex
     for index, message in enumerate(chunks, 1):
         content = image_description or _history_text(message)
@@ -125,6 +261,7 @@ async def deliver_reply(
                 "model_name": model,
                 "platform_message_id": str(mid),
                 "delivery": (reply_id, index),
+                **sender_kwargs,
             }
             if reply_target:
                 append_kwargs["reply_to_message_id"] = reply_target

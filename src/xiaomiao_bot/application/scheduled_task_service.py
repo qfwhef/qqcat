@@ -471,7 +471,7 @@ class ScheduledTaskService:
                 return await bot.send_group_msg(group_id=target, message=message)
             return await bot.send_private_msg(user_id=target, message=message)
 
-        await deliver_reply(self.ai_service.session_store, event, messages, reply.model, send)
+        await deliver_reply(self.ai_service.session_store, event, messages, reply.model, send, bot=bot)
 
     @staticmethod
     def _job_id(task_id: int) -> str:

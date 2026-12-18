@@ -8,7 +8,7 @@ import contextvars
 import random
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TypeVar
@@ -22,14 +22,14 @@ from ..core.async_blocking import run_blocking
 from ..core.config import settings
 from ..core.constants import is_official_qq_bot
 from ..core.logging import get_logger
-from ..domain.models import ChatHandleResult
+from ..domain.models import ChatHandleResult, SessionScope
 from ..infrastructure.image_cache_store import ImageCacheStore
-from ..infrastructure.session_store import SessionStore
+from ..infrastructure.session_store import SessionStore, normalize_display_name
 from .admin_auth_service import AdminAuthService
 from .ai_service import AIService
 from .chat_export_service import ChatExportService
 from .command_service import CommandService
-from .delivery import deliver_reply
+from .delivery import bot_sender_kwargs, deliver_reply, resolve_bot_sender
 
 logger = get_logger("聊天服务")
 _T = TypeVar("_T")
@@ -321,6 +321,7 @@ class ChatService:
                 await deliver_reply(
                     self.session_store, event, messages, reply.model,
                     lambda message: bot.send(event=event, message=message), on_first_confirmed=confirmed,
+                    bot=bot,
                 )
             return ChatHandleResult()
 
@@ -529,11 +530,23 @@ class ChatService:
         if is_official_qq_bot(actor_id):
             return ChatHandleResult()
 
-        scope = self.session_store.get_scope(event)
-        actor_name = await self._resolve_poke_name(bot, event, actor_id)
+        self_id = int(bot.self_id)
+        is_self_actor = actor_id == self_id
         target_id = int(getattr(event, "target_id", 0) or 0)
+        raw_group_id = getattr(event, "group_id", None)
+        if raw_group_id not in {None, ""} and int(raw_group_id) > 0:
+            scope = SessionScope(session_type="group", session_id=int(raw_group_id))
+        elif is_self_actor:
+            if target_id <= 0:
+                return ChatHandleResult()
+            # Private self-poke echoes carry user_id=self_id; route to the peer's session.
+            scope = SessionScope(session_type="private", session_id=target_id)
+        else:
+            scope = self.session_store.get_scope(event)
+
+        actor_name = await self._resolve_poke_target_name(bot, event, actor_id)
         target_name = await self._resolve_poke_target_name(bot, event, target_id)
-        poke_text = self._build_poke_text(event, actor_name, target_name)
+        poke_text, action, suffix = self._extract_poke_details(event, actor_name, target_name)
         logger.info(
             "👆 收到拍一拍: session=%s:%s actor=%s target=%s content=%s",
             scope.session_type,
@@ -543,13 +556,44 @@ class ChatService:
             poke_text,
         )
 
+        echo_claimed = False
+        if is_self_actor and target_id > 0:
+            echo_claimed = bool(
+                self.ai_service.tools.notify_poke_echo(
+                    session_type=scope.session_type,
+                    session_id=scope.session_id,
+                    target_user_id=target_id,
+                    poke_text=poke_text,
+                    target_name=target_name,
+                    action=action,
+                    suffix=suffix,
+                )
+            )
+
         synthetic_event = _SyntheticNoticeEvent(
             session_type=scope.session_type,
             session_id=scope.session_id,
-            user_id=actor_id,
-            user_name=actor_name,
+            user_id=target_id if (is_self_actor and scope.session_type == "private") else actor_id,
+            user_name=target_name if (is_self_actor and scope.session_type == "private") else actor_name,
             group_name=getattr(event, "group_name", None),
         )
+        if is_self_actor:
+            if not echo_claimed:
+                sender_uid, sender_nick, sender_card = await resolve_bot_sender(
+                    bot,
+                    session_type=scope.session_type,
+                    session_id=scope.session_id,
+                    store=self.session_store,
+                )
+                await run_blocking(
+                    self.session_store.append_assistant_message,
+                    synthetic_event,
+                    f"[拍一拍] {poke_text}",
+                    **bot_sender_kwargs(sender_uid, sender_nick, sender_card),
+                )
+                await self.ai_service.maybe_summarize_memory(synthetic_event)
+            return ChatHandleResult()
+
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if scope.session_type == "group":
             context_msg = f"[{timestamp}][{actor_name}|{getattr(event, 'user_id', '')}]: {poke_text}"
@@ -557,7 +601,7 @@ class ChatService:
             context_msg = f"[{timestamp}][{actor_name}]: {poke_text}"
 
         sleeping, enabled, _ = await run_blocking(self.session_store.chat_settings, synthetic_event)
-        if sleeping or not enabled or target_id != int(bot.self_id) or actor_id == int(bot.self_id):
+        if sleeping or not enabled or target_id != self_id:
             await run_blocking(
                 self.session_store.append_user_message, synthetic_event, context_msg, is_at_bot=False,
             )
@@ -587,6 +631,7 @@ class ChatService:
                 await deliver_reply(
                     self.session_store, synthetic_event, messages, reply.model,
                     lambda message: bot.send(event=event, message=message),
+                    bot=bot,
                 )
         return ChatHandleResult()
 
@@ -637,6 +682,7 @@ class ChatService:
                 bot=bot,
                 event=event,
                 target_user_id=target_qq,
+                wait_for_echo=False,
             )
         except ValueError as exc:
             return ChatHandleResult(should_finish=True, finish_text=str(exc))
@@ -847,6 +893,7 @@ class ChatService:
                 self.session_store, event, [self._build_image_message(image_file)], model,
                 lambda message: bot.send(event=event, message=message),
                 image_description=f"[图片:AI生成] 提示词：{prompt}",
+                bot=bot,
             )
         return ChatHandleResult()
 
@@ -857,16 +904,46 @@ class ChatService:
         msg += MessageSegment.image(image_file)
         return msg
 
+    async def _lookup_history_sender_name(self, session_type: str, session_id: int, qq: int) -> str:
+        if session_id <= 0 or qq <= 0:
+            return ""
+        try:
+            cached = await run_blocking(
+                self.session_store.get_latest_sender_display_name,
+                session_type=session_type,
+                session_id=session_id,
+                user_id=qq,
+            )
+        except Exception:
+            return ""
+        return normalize_display_name(cached) if isinstance(cached, str) else ""
+
     async def _resolve_poke_name(self, bot: Bot, event: Event, qq: int) -> str:
         if qq <= 0:
             return "未知用户"
         group_id = getattr(event, "group_id", None)
         if group_id not in {None, ""}:
+            gid = int(group_id)
+            card = ""
+            nickname = ""
             try:
-                info = await bot.get_group_member_info(group_id=int(group_id), user_id=qq, no_cache=False)
-                return str(info.get("card") or info.get("nickname") or qq)
+                info = await bot.get_group_member_info(group_id=gid, user_id=qq, no_cache=False)
+                if isinstance(info, Mapping):
+                    card = normalize_display_name(info.get("card"))
+                    nickname = normalize_display_name(info.get("nickname"))
             except Exception:
-                return str(qq)
+                pass
+            if card:
+                return card
+            history_name = await self._lookup_history_sender_name("group", gid, qq)
+            if history_name:
+                return history_name
+            if nickname:
+                return nickname
+            return str(qq)
+        history_name = await self._lookup_history_sender_name("private", qq, qq)
+        if history_name:
+            return history_name
         return str(qq)
 
     async def _resolve_poke_target_name(self, bot: Bot, event: Event, qq: int) -> str:
@@ -874,10 +951,17 @@ class ChatService:
             return "小喵"
         return await self._resolve_poke_name(bot, event, qq)
 
+    @classmethod
+    def _build_poke_text(cls, event: Event, actor_name: str, target_name: str) -> str:
+        content, _, _ = cls._extract_poke_details(event, actor_name, target_name)
+        return content
+
     @staticmethod
-    def _build_poke_text(event: Event, actor_name: str, target_name: str) -> str:
+    def _extract_poke_details(event: Event, actor_name: str, target_name: str) -> tuple[str, str, str]:
         raw_info = getattr(event, "raw_info", None) or []
         parts: list[str] = []
+        action_parts: list[str] = []
+        suffix_parts: list[str] = []
         qq_index = 0
         for item in raw_info:
             if not isinstance(item, dict):
@@ -891,5 +975,11 @@ class ChatService:
                 text = str(item.get("txt", "")).strip()
                 if text:
                     parts.append(text)
+                    if qq_index == 1:
+                        action_parts.append(text)
+                    elif qq_index >= 2:
+                        suffix_parts.append(text)
         content = "".join(parts).strip()
-        return content or f"“{actor_name}”戳了戳“{target_name}”"
+        if not content:
+            return f"“{actor_name}”戳了戳“{target_name}”", "戳了戳", ""
+        return content, "".join(action_parts), "".join(suffix_parts)

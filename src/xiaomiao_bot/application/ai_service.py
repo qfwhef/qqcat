@@ -42,7 +42,8 @@ from ..core.logging import get_logger
 from ..domain.models import GeneratedReply
 from ..infrastructure.image_cache_store import ImageCacheStore
 from ..infrastructure.runtime_config_store import RuntimeConfigStore
-from ..infrastructure.session_store import SessionStore
+from ..infrastructure.session_store import SessionStore, normalize_display_name
+from .delivery import bot_sender_kwargs, resolve_bot_sender
 from ..tools import ToolRegistry
 
 logger = get_logger("AI服务")
@@ -592,6 +593,7 @@ class AIService:
                     tool_args=params,
                     tool_result=tool_result,
                 )
+                await self._append_poke_echo_message(event, tool_name, tool_result, bot=bot)
                 if tool_result.get("ok"):
                     reply_content = self._render_tool_result(tool_name, tool_result.get("result", {}))
                 else:
@@ -935,12 +937,12 @@ class AIService:
                 speaker = "小喵"
             else:
                 role_label = "用户"
-                speaker = str(
-                    row.get("sender_card")
-                    or row.get("sender_nickname")
-                    or row.get("sender_user_id")
+                speaker = (
+                    normalize_display_name(row.get("sender_card"))
+                    or normalize_display_name(row.get("sender_nickname"))
+                    or str(row.get("sender_user_id") or "").strip()
                     or "群友"
-                ).strip()
+                )
             excerpt = self._format_quote_excerpt(str(row.get("content_text") or ""))
             seen_ids.add(mid)
             entries.append(
@@ -1380,6 +1382,7 @@ class AIService:
                 tool_args=tool_args,
                 tool_result=result,
             )
+            await self._append_poke_echo_message(event, tool_call.function.name, result, bot=bot)
             tool_content = json.dumps(result, ensure_ascii=False)
             if len(tool_content) > self.max_tool_payload_chars:
                 tool_content = f"{tool_content[: self.max_tool_payload_chars]}\n...[tool result truncated]..."
@@ -1387,6 +1390,36 @@ class AIService:
                 {"role": "tool", "tool_call_id": tool_call.id, "content": tool_content}
             )
         return True
+
+    async def _append_poke_echo_message(
+        self,
+        event: Event,
+        tool_name: str,
+        tool_result: dict[str, Any],
+        *,
+        bot: Any | None = None,
+    ) -> None:
+        if tool_name != "poke_user" or not isinstance(tool_result, dict) or not tool_result.get("ok"):
+            return
+        payload = tool_result.get("result")
+        if not isinstance(payload, dict) or not payload.get("echo_received"):
+            return
+        poke_text = str(payload.get("poke_text") or "").strip()
+        if not poke_text:
+            return
+        scope = self.session_store.get_scope(event)
+        sender_uid, sender_nick, sender_card = await resolve_bot_sender(
+            bot,
+            session_type=scope.session_type,
+            session_id=scope.session_id,
+            store=self.session_store,
+        )
+        await run_blocking(
+            self.session_store.append_assistant_message,
+            event,
+            f"[拍一拍] {poke_text}",
+            **bot_sender_kwargs(sender_uid, sender_nick, sender_card),
+        )
 
     async def _describe_images_in_context(
         self,
@@ -1548,7 +1581,8 @@ class AIService:
     @staticmethod
     def _render_tool_result(tool_name: str, payload: dict[str, Any]) -> str:
         if tool_name == "poke_user":
-            return "已经拍了一下对方喵~"
+            poke_text = str(payload.get("poke_text") or "").strip()
+            return f"已经拍了一下对方喵~（{poke_text}）" if poke_text else "已经拍了一下对方喵~"
         if tool_name == "get_current_time":
             return f"现在时间是：{payload.get('human', '')}"
         if tool_name == "get_weather":

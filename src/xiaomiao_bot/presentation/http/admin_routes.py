@@ -7,9 +7,11 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
+from nonebot import get_bots
 from pydantic import BaseModel, Field
 
 from ...application.chat_export_service import ExportedChatFile
+from ...application.delivery import resolve_bot_sender
 from ...application.prompt_defaults import (
     DEFAULT_PROMPT_BASE,
     DEFAULT_PROMPT_LOGIC_AT_ME,
@@ -20,6 +22,7 @@ from ...application.prompt_defaults import (
 )
 from ...bootstrap.container import get_container
 from ...core.async_blocking import run_blocking
+from ...infrastructure.session_store import normalize_display_name
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -1002,6 +1005,43 @@ async def update_private_config(
     )
 
 
+async def _fill_missing_assistant_sender(
+    payload: dict[str, Any],
+    *,
+    session_type: str,
+    session_id: int | None,
+) -> dict[str, Any]:
+    items = payload.get("items")
+    if not isinstance(items, list) or not items or session_id is None:
+        return payload
+    missing = [
+        item
+        for item in items
+        if isinstance(item, dict)
+        and item.get("role") == "assistant"
+        and not normalize_display_name(item.get("sender_card"))
+        and not normalize_display_name(item.get("sender_nickname"))
+    ]
+    if not missing:
+        return payload
+    bots = list(get_bots().values())
+    bot = bots[0] if bots else None
+    sender_uid, sender_nick, sender_card = await resolve_bot_sender(
+        bot,
+        session_type=session_type,
+        session_id=int(session_id),
+        store=get_container().session_store,
+    )
+    for item in missing:
+        if item.get("sender_user_id") is None and sender_uid is not None:
+            item["sender_user_id"] = sender_uid
+        if sender_nick:
+            item["sender_nickname"] = sender_nick
+        if session_type == "group" and sender_card:
+            item["sender_card"] = sender_card
+    return payload
+
+
 @router.get("/messages/group")
 async def list_group_messages(
     request: Request,
@@ -1019,7 +1059,7 @@ async def list_group_messages(
     is_deleted: bool | None = Query(default=None),
 ) -> dict[str, Any]:
     _get_current_admin(request, x_admin_token)
-    return get_container().admin_service.list_messages(
+    result = get_container().admin_service.list_messages(
         session_type="group",
         page=page,
         page_size=page_size,
@@ -1033,6 +1073,7 @@ async def list_group_messages(
         is_tool=is_tool,
         is_deleted=is_deleted,
     )
+    return await _fill_missing_assistant_sender(result, session_type="group", session_id=session_id)
 
 
 def _build_export_response(exported: ExportedChatFile) -> Response:
@@ -1103,11 +1144,13 @@ async def get_group_message_detail(
 ) -> dict[str, Any]:
     _get_current_admin(request, x_admin_token)
     try:
-        return get_container().admin_service.get_message_detail(
+        detail = get_container().admin_service.get_message_detail(
             session_type="group",
             session_id=session_id,
             message_id=message_id,
         )
+        await _fill_missing_assistant_sender({"items": [detail]}, session_type="group", session_id=session_id)
+        return detail
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
@@ -1250,7 +1293,7 @@ async def list_private_messages(
     is_deleted: bool | None = Query(default=None),
 ) -> dict[str, Any]:
     _get_current_admin(request, x_admin_token)
-    return get_container().admin_service.list_messages(
+    result = get_container().admin_service.list_messages(
         session_type="private",
         page=page,
         page_size=page_size,
@@ -1264,6 +1307,7 @@ async def list_private_messages(
         is_tool=is_tool,
         is_deleted=is_deleted,
     )
+    return await _fill_missing_assistant_sender(result, session_type="private", session_id=session_id)
 
 
 @router.get("/messages/private/{session_id}/export")
@@ -1315,11 +1359,13 @@ async def get_private_message_detail(
 ) -> dict[str, Any]:
     _get_current_admin(request, x_admin_token)
     try:
-        return get_container().admin_service.get_message_detail(
+        detail = get_container().admin_service.get_message_detail(
             session_type="private",
             session_id=session_id,
             message_id=message_id,
         )
+        await _fill_missing_assistant_sender({"items": [detail]}, session_type="private", session_id=session_id)
+        return detail
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 

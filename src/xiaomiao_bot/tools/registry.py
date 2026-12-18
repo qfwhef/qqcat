@@ -131,6 +131,8 @@ except Exception as exc:  # noqa: BLE001
         self.poke_back_max_per_window = 3
         self.poke_back_loop_cooldown_seconds = 180.0
         self._poke_tracking_max_keys = 512
+        self._poke_echo_waiters: dict[tuple[str, int, int], list[asyncio.Future[dict[str, Any]]]] = {}
+        self.poke_echo_timeout_seconds = 0.8
         self._ensure_tool_table()
         self._ensure_mcp_tables()
         self._register_builtin_tools()
@@ -1167,6 +1169,7 @@ except Exception as exc:  # noqa: BLE001
         bot: Any | None,
         event: Event,
         target_user_id: int | str | None = None,
+        wait_for_echo: bool = True,
     ) -> dict[str, Any]:
         active_bot = bot or _CURRENT_BOT.get() or self._resolve_connected_bot(event)
         if active_bot is None:
@@ -1201,21 +1204,96 @@ except Exception as exc:  # noqa: BLE001
             remain = max(1, int(until - now + 0.99))
             raise ValueError(f"刚刚拍过 {target_qq} 了，请 {remain} 秒后再拍")
 
-        await self._call_poke_api(active_bot, user_id=target_qq, group_id=group_id)
-        self._poke_cooldowns[cooldown_key] = now + self.poke_cooldown_seconds
-        if is_poke_notice:
-            self._record_poke_back(cooldown_key, now)
-        logger.info(
-            "👆 已发送 QQ 拍一拍: session=%s:%s target=%s",
-            session_type,
-            session_id,
-            target_qq,
-        )
-        return {
+        # Register before sending so a fast gateway echo cannot arrive ahead of the waiter.
+        waiter: asyncio.Future[dict[str, Any]] | None = None
+        if wait_for_echo and self.poke_echo_timeout_seconds > 0:
+            waiter = asyncio.get_running_loop().create_future()
+            self._poke_echo_waiters.setdefault(cooldown_key, []).append(waiter)
+
+        echo: dict[str, Any] | None = None
+        try:
+            await self._call_poke_api(active_bot, user_id=target_qq, group_id=group_id)
+            sent_at = time.monotonic()
+            self._poke_cooldowns[cooldown_key] = sent_at + self.poke_cooldown_seconds
+            if is_poke_notice:
+                self._record_poke_back(cooldown_key, sent_at)
+            logger.info(
+                "👆 已发送 QQ 拍一拍: session=%s:%s target=%s",
+                session_type,
+                session_id,
+                target_qq,
+            )
+            if waiter is not None:
+                try:
+                    echo = await asyncio.wait_for(waiter, timeout=self.poke_echo_timeout_seconds)
+                except asyncio.TimeoutError:
+                    echo = waiter.result() if waiter.done() and not waiter.cancelled() else None
+        finally:
+            if waiter is not None:
+                self._remove_poke_echo_waiter(cooldown_key, waiter)
+
+        result: dict[str, Any] = {
             "session_type": session_type,
             "group_id": group_id,
             "target_user_id": target_qq,
+            "echo_received": echo is not None,
         }
+        if echo is not None:
+            result["poke_text"] = echo["poke_text"]
+            if echo.get("target_name"):
+                result["target_name"] = echo["target_name"]
+            if echo.get("action"):
+                result["action"] = echo["action"]
+            if echo.get("suffix"):
+                result["suffix"] = echo["suffix"]
+        return result
+
+    def notify_poke_echo(
+        self,
+        *,
+        session_type: str,
+        session_id: int,
+        target_user_id: int,
+        poke_text: str,
+        target_name: str = "",
+        action: str = "",
+        suffix: str = "",
+    ) -> bool:
+        key = (session_type, int(session_id), int(target_user_id))
+        waiters = self._poke_echo_waiters.get(key)
+        if not waiters:
+            return False
+        payload = {
+            "poke_text": poke_text,
+            "target_name": target_name,
+            "action": action,
+            "suffix": suffix,
+        }
+        delivered = False
+        while waiters:
+            waiter = waiters.pop(0)
+            if not waiter.done():
+                waiter.set_result(payload)
+                delivered = True
+                break
+        if not waiters:
+            self._poke_echo_waiters.pop(key, None)
+        return delivered
+
+    def _remove_poke_echo_waiter(
+        self,
+        key: tuple[str, int, int],
+        waiter: asyncio.Future[dict[str, Any]],
+    ) -> None:
+        waiters = self._poke_echo_waiters.get(key)
+        if not waiters:
+            return
+        try:
+            waiters.remove(waiter)
+        except ValueError:
+            return
+        if not waiters:
+            self._poke_echo_waiters.pop(key, None)
 
     @staticmethod
     def _parse_poke_target_qq(raw_target: int | str | None, *, default_user_id: int) -> int:

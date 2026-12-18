@@ -553,8 +553,10 @@ const editForm = reactive({
 
 const summarize = (value: string) =>
   value?.length > 80 ? `${value.slice(0, 80)}...` : value;
+const normalizeDisplayName = (value: unknown) =>
+  String(value ?? "").replace(/^[\s\u200b\u200c\u200d\ufeff]+|[\s\u200b\u200c\u200d\ufeff]+$/g, "");
 const displaySenderName = (row: any) =>
-  row.sender_card || row.sender_nickname || "-";
+  normalizeDisplayName(row.sender_card) || normalizeDisplayName(row.sender_nickname) || "-";
 const tableMaxHeight = computed(() => Math.max(220, tableMaxHeightPx.value));
 
 const formatJson = (value: unknown) => {
