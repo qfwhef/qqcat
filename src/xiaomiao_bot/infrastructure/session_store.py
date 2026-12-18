@@ -12,6 +12,7 @@ from nonebot.adapters.onebot.v11 import Event, GroupMessageEvent
 from pymysql.err import IntegrityError
 
 from ..core.config import settings
+from ..core.constants import normalize_bot_display_name, normalize_display_name
 from ..core.logging import get_logger
 from ..domain.models import HistoryItem, SessionScope, SummaryState
 from ..infrastructure.database import database, dumps_json
@@ -20,19 +21,6 @@ from ..infrastructure.runtime_config_store import runtime_config_store
 logger = get_logger("会话存储")
 
 _SAFE_TABLE_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
-_INVISIBLE_NAME_CHARS = "\u200b\u200c\u200d\ufeff"
-
-
-def normalize_display_name(value: Any) -> str:
-    """Trim Unicode whitespace (including full-width spaces) and zero-width chars."""
-    if value is None:
-        return ""
-    text = str(value).strip()
-    while text and (text[0].isspace() or text[0] in _INVISIBLE_NAME_CHARS):
-        text = text[1:]
-    while text and (text[-1].isspace() or text[-1] in _INVISIBLE_NAME_CHARS):
-        text = text[:-1]
-    return text
 
 
 class SessionStore:
@@ -1353,21 +1341,30 @@ class SessionStore:
         quoted_sender_user_id = None
         quoted_sender_nickname = None
         quoted_text = None
+        norm_sender_uid = int(sender_user_id) if sender_user_id not in {None, ""} else None
+        norm_sender_nick = normalize_bot_display_name(sender_nickname) or None
+        norm_sender_card = normalize_bot_display_name(sender_card) or None
         if quoted_platform_id:
             db_row = self._find_message_by_platform_id(scope, quoted_platform_id)
             if db_row:
                 quoted_role = db_row.get("role")
                 quoted_sender_user_id = db_row.get("sender_user_id")
-                quoted_sender_nickname = (
-                    db_row.get("sender_card")
-                    or db_row.get("sender_nickname")
-                    or ("小喵" if quoted_role == "assistant" else None)
-                )
+                if quoted_role == "assistant":
+                    quoted_sender_nickname = (
+                        normalize_bot_display_name(db_row.get("sender_card"))
+                        or normalize_bot_display_name(db_row.get("sender_nickname"))
+                        or norm_sender_card
+                        or norm_sender_nick
+                        or None
+                    )
+                else:
+                    quoted_sender_nickname = (
+                        normalize_display_name(db_row.get("sender_card"))
+                        or normalize_display_name(db_row.get("sender_nickname"))
+                        or None
+                    )
                 quoted_text = db_row.get("content_text")
         is_reply = 1 if quoted_platform_id else 0
-        norm_sender_uid = int(sender_user_id) if sender_user_id not in {None, ""} else None
-        norm_sender_nick = normalize_display_name(sender_nickname) or None
-        norm_sender_card = normalize_display_name(sender_card) or None
         if scope.session_type == "group":
             return (
                 platform_message_id,
@@ -1511,10 +1508,15 @@ class SessionStore:
         is_dict = isinstance(reply_obj, dict)
         sender = (reply_obj.get("sender") if is_dict else getattr(reply_obj, "sender", None)) or {}
         sender_user_id = getattr(sender, "user_id", None) if not isinstance(sender, dict) else sender.get("user_id")
+        raw_card = getattr(sender, "card", None) if not isinstance(sender, dict) else sender.get("card")
+        raw_nick = getattr(sender, "nickname", None) if not isinstance(sender, dict) else sender.get("nickname")
+        is_quoted_bot = bool(
+            sender_user_id and str(sender_user_id) == str(getattr(event, "self_id", None))
+        )
         sender_nickname = (
-            getattr(sender, "card", None) if not isinstance(sender, dict) else sender.get("card")
-        ) or (
-            getattr(sender, "nickname", None) if not isinstance(sender, dict) else sender.get("nickname")
+            (normalize_bot_display_name(raw_card) or normalize_bot_display_name(raw_nick))
+            if is_quoted_bot
+            else (normalize_display_name(raw_card) or normalize_display_name(raw_nick))
         )
         quoted_text = str(
             (reply_obj.get("message") if is_dict else getattr(reply_obj, "message", ""))
@@ -1530,11 +1532,9 @@ class SessionStore:
                 or ""
             )
             or None,
-            "quoted_role": "assistant" if sender_user_id and str(sender_user_id) == str(
-                getattr(event, "self_id", None)
-            ) else "user",
+            "quoted_role": "assistant" if is_quoted_bot else "user",
             "quoted_sender_user_id": int(sender_user_id) if sender_user_id else None,
-            "quoted_sender_nickname": str(sender_nickname).strip() if sender_nickname else None,
+            "quoted_sender_nickname": sender_nickname or None,
             "quoted_text": quoted_text,
         }
         quoted_platform_message_id = result["quoted_platform_message_id"]
@@ -1545,12 +1545,33 @@ class SessionStore:
                 result["quoted_sender_user_id"] = (
                     db_row.get("sender_user_id") or result["quoted_sender_user_id"]
                 )
-                result["quoted_sender_nickname"] = (
-                    db_row.get("sender_card")
-                    or db_row.get("sender_nickname")
-                    or result["quoted_sender_nickname"]
-                )
+                if result["quoted_role"] == "assistant":
+                    result["quoted_sender_nickname"] = (
+                        normalize_bot_display_name(db_row.get("sender_card"))
+                        or normalize_bot_display_name(db_row.get("sender_nickname"))
+                        or normalize_bot_display_name(result["quoted_sender_nickname"])
+                        or None
+                    )
+                else:
+                    result["quoted_sender_nickname"] = (
+                        normalize_display_name(db_row.get("sender_card"))
+                        or normalize_display_name(db_row.get("sender_nickname"))
+                        or result["quoted_sender_nickname"]
+                    )
                 result["quoted_text"] = db_row.get("content_text") or result["quoted_text"]
+        if result["quoted_role"] == "assistant" and not result["quoted_sender_nickname"]:
+            lookup_uid = result["quoted_sender_user_id"] or getattr(event, "self_id", None)
+            if lookup_uid:
+                result["quoted_sender_nickname"] = (
+                    normalize_bot_display_name(
+                        self.get_latest_sender_display_name(
+                            session_type=scope.session_type,
+                            session_id=scope.session_id,
+                            user_id=int(lookup_uid),
+                        )
+                    )
+                    or None
+                )
         return result
 
     def _find_message_by_platform_id(

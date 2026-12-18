@@ -8,7 +8,11 @@ from typing import Any
 
 from nonebot.adapters.onebot.v11 import Bot, Event, Message, MessageSegment
 
-from ...core.constants import is_official_qq_bot
+from ...core.constants import (
+    is_official_qq_bot,
+    normalize_bot_display_name,
+    normalize_display_name,
+)
 from ...core.text_splitting import split_text_chunks
 
 
@@ -88,7 +92,13 @@ def build_text_messages(
     return messages
 
 
-async def enrich_reply_context(bot: Bot, event: Event, msg: str) -> str:
+async def enrich_reply_context(
+    bot: Bot,
+    event: Event,
+    msg: str,
+    *,
+    bot_name: str | None = None,
+) -> str:
     reply_obj = getattr(event, "reply", None)
     reply_id = _extract_reply_id(reply_obj, str(getattr(event, "message", "")))
     if not reply_id or "[回复消息" in msg:
@@ -97,7 +107,22 @@ async def enrich_reply_context(bot: Bot, event: Event, msg: str) -> str:
     try:
         quoted = await bot.get_msg(message_id=int(reply_id))
         sender = quoted.get("sender", {}) if isinstance(quoted, dict) else {}
-        sender_name = sender.get("card") or sender.get("nickname") or str(sender.get("user_id", "未知用户"))
+        sender_uid = str(sender.get("user_id") or "").strip()
+        self_id = str(getattr(bot, "self_id", "") or "").strip()
+        if self_id and sender_uid == self_id:
+            sender_name = (
+                normalize_bot_display_name(sender.get("card"))
+                or normalize_bot_display_name(bot_name)
+                or normalize_bot_display_name(sender.get("nickname"))
+                or self_id
+            )
+        else:
+            sender_name = (
+                normalize_display_name(sender.get("card"))
+                or normalize_display_name(sender.get("nickname"))
+                or sender_uid
+                or "未知用户"
+            )
         quoted_raw = str(quoted.get("raw_message") or "").strip() if isinstance(quoted, dict) else ""
         if not quoted_raw:
             quoted_raw = f"id={reply_id}"

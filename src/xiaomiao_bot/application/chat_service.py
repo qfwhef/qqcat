@@ -29,7 +29,12 @@ from .admin_auth_service import AdminAuthService
 from .ai_service import AIService
 from .chat_export_service import ChatExportService
 from .command_service import CommandService
-from .delivery import bot_sender_kwargs, deliver_reply, resolve_bot_sender
+from .delivery import (
+    bot_sender_kwargs,
+    deliver_reply,
+    resolve_bot_display_name,
+    resolve_bot_sender,
+)
 
 logger = get_logger("聊天服务")
 _T = TypeVar("_T")
@@ -204,8 +209,23 @@ class ChatService:
 
         is_private = self._is_private_event(event)
         is_at_me = self.parser.check_at_bot(bot, event)
-        msg = await self.parser.parse_message(bot, event)
-        msg = await enrich_reply_context(bot, event, msg)
+        bot_name: str | None = None
+        has_reply = getattr(event, "reply", None) is not None or any(
+            getattr(seg, "type", "") == "reply" for seg in (getattr(event, "message", None) or [])
+        )
+        if is_at_me or has_reply:
+            msg_scope = self.session_store.get_scope(event)
+            bot_name = (
+                await resolve_bot_display_name(
+                    bot,
+                    session_type=msg_scope.session_type,
+                    session_id=msg_scope.session_id,
+                    store=self.session_store,
+                )
+                or None
+            )
+        msg = await self.parser.parse_message(bot, event, bot_name=bot_name)
+        msg = await enrich_reply_context(bot, event, msg, bot_name=bot_name)
         self._schedule_received_image_caching(event, msg)
         logger.info(
             "📨 收到消息: user_id=%s group_id=%s at_me=%s content=%s",
@@ -217,12 +237,14 @@ class ChatService:
         if not msg and (is_private or not is_at_me):
             logger.info("ℹ️ 消息解析后为空（系统/卡片通知或无有效内容），跳过处理")
             return ChatHandleResult()
-        if not is_private and is_at_me and "@小喵" not in msg:
-            msg = "@小喵" if not msg else f"@小喵 {msg}".strip()
+        mention_tag = f"@{bot_name}" if bot_name else f"@{getattr(bot, 'self_id', '')}"
+        if not is_private and is_at_me and mention_tag != "@" and mention_tag not in msg and "@小喵" not in msg:
+            msg = mention_tag if not msg else f"{mention_tag} {msg}".strip()
 
         user_name = self.parser.get_user_name(event)
         command_msg = self._strip_leading_bot_mention(
-            self._strip_leading_reply_prefix(self._strip_leading_bot_mention(msg))
+            self._strip_leading_reply_prefix(self._strip_leading_bot_mention(msg, bot_name=bot_name)),
+            bot_name=bot_name,
         )
         cmd, args = self.command_service.parse_command(command_msg)
         if cmd:
@@ -277,7 +299,7 @@ class ChatService:
                 return ChatHandleResult()
 
         group_id = int(getattr(event, "group_id", 0) or 0)
-        loop_signature = self._normalize_loop_signature(msg)
+        loop_signature = self._normalize_loop_signature(msg, bot_name=bot_name)
         if group_id > 0 and sender_id > 0:
             if self._is_group_user_loop_blocked(group_id, sender_id, loop_signature, time.monotonic()):
                 logger.warning(
@@ -365,8 +387,12 @@ class ChatService:
         return text
 
     @staticmethod
-    def _strip_leading_bot_mention(msg: str) -> str:
-        return re.sub(r"^\s*@小喵\s*", "", msg, count=1).strip()
+    def _strip_leading_bot_mention(msg: str, bot_name: str | None = None) -> str:
+        names = ["小喵"]
+        if bot_name:
+            names.insert(0, bot_name)
+        pattern = "|".join(re.escape(name) for name in dict.fromkeys(names))
+        return re.sub(rf"^\s*@(?:{pattern})\s*", "", msg, count=1).strip()
 
     def _decide_reply(self, bot: Bot, event: Event, msg: str, is_at_me: bool) -> _ReplyDecision:
         """Decide whether a normal message deserves an AI response."""
@@ -410,8 +436,8 @@ class ChatService:
         return self._current_queue_is_latest() and not sleeping and enabled
 
     @classmethod
-    def _normalize_loop_signature(cls, msg: str) -> str:
-        text = cls._strip_leading_bot_mention(msg)
+    def _normalize_loop_signature(cls, msg: str, bot_name: str | None = None) -> str:
+        text = cls._strip_leading_bot_mention(msg, bot_name=bot_name)
         return re.sub(r"\s+", " ", text).strip()[:200]
 
     def _prune_loop_tracking(self, now: float) -> None:
@@ -544,8 +570,8 @@ class ChatService:
         else:
             scope = self.session_store.get_scope(event)
 
-        actor_name = await self._resolve_poke_target_name(bot, event, actor_id)
-        target_name = await self._resolve_poke_target_name(bot, event, target_id)
+        actor_name = await self._resolve_poke_target_name(bot, event, actor_id, scope=scope)
+        target_name = await self._resolve_poke_target_name(bot, event, target_id, scope=scope)
         poke_text, action, suffix = self._extract_poke_details(event, actor_name, target_name)
         logger.info(
             "👆 收到拍一拍: session=%s:%s actor=%s target=%s content=%s",
@@ -946,9 +972,23 @@ class ChatService:
             return history_name
         return str(qq)
 
-    async def _resolve_poke_target_name(self, bot: Bot, event: Event, qq: int) -> str:
+    async def _resolve_poke_target_name(
+        self,
+        bot: Bot,
+        event: Event,
+        qq: int,
+        *,
+        scope: SessionScope | None = None,
+    ) -> str:
         if qq == int(bot.self_id):
-            return "小喵"
+            target_scope = scope or self.session_store.get_scope(event)
+            return await resolve_bot_display_name(
+                bot,
+                session_type=target_scope.session_type,
+                session_id=target_scope.session_id,
+                store=self.session_store,
+                fallback=str(qq),
+            )
         return await self._resolve_poke_name(bot, event, qq)
 
     @classmethod

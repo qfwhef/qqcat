@@ -14,6 +14,7 @@ from nonebot.adapters.onebot.v11.exception import ActionFailed
 
 from ..adapters.onebot.message_renderer import is_valid_platform_message_id, strip_reply_segment
 from ..core.async_blocking import run_blocking
+from ..core.constants import normalize_bot_display_name
 from ..core.logging import get_logger
 from ..infrastructure.session_store import SessionStore, normalize_display_name
 
@@ -22,7 +23,6 @@ _BOT_SENDER_CACHE_TTL_SECONDS = 300.0
 _BOT_SENDER_CACHE_MAX_KEYS = 1024
 _BOT_SENDER_CACHE: dict[tuple[int, str, int], tuple[float, int, str | None, str | None]] = {}
 _BOT_GLOBAL_NICKNAME: dict[int, str] = {}
-_PLACEHOLDER_BOT_NICKNAMES = frozenset({"QQBot"})
 
 
 def clear_bot_sender_cache() -> None:
@@ -102,17 +102,21 @@ async def resolve_bot_sender(
                     timeout=2.0,
                 )
                 if isinstance(info, Mapping):
-                    card = normalize_display_name(info.get("card"))
-                    nickname = normalize_display_name(info.get("nickname"))
+                    card = normalize_bot_display_name(info.get("card"))
+                    nickname = normalize_bot_display_name(info.get("nickname"))
             except Exception:
                 pass
         if not card:
-            card = await _lookup_stored_display_name(
-                store, session_type="group", session_id=sid, user_id=self_id,
+            card = normalize_bot_display_name(
+                await _lookup_stored_display_name(
+                    store, session_type="group", session_id=sid, user_id=self_id,
+                )
             )
+        if not nickname and not card:
+            nickname = _BOT_GLOBAL_NICKNAME.get(self_id, "")
         display_nick = nickname or card or None
         display_card = card or nickname or None
-        if display_nick and display_nick not in _PLACEHOLDER_BOT_NICKNAMES:
+        if display_nick:
             _BOT_GLOBAL_NICKNAME[self_id] = display_nick
         if display_nick or display_card:
             if len(_BOT_SENDER_CACHE) >= _BOT_SENDER_CACHE_MAX_KEYS:
@@ -127,14 +131,16 @@ async def resolve_bot_sender(
             try:
                 info = await asyncio.wait_for(login_getter(), timeout=2.0)
                 if isinstance(info, Mapping):
-                    candidate = normalize_display_name(info.get("nickname"))
-                    if candidate and candidate not in _PLACEHOLDER_BOT_NICKNAMES and candidate != str(self_id):
+                    candidate = normalize_bot_display_name(info.get("nickname"))
+                    if candidate and candidate != str(self_id):
                         nick = candidate
             except Exception:
                 pass
     if not nick:
-        nick = await _lookup_stored_display_name(
-            store, session_type="private", session_id=sid, user_id=self_id,
+        nick = normalize_bot_display_name(
+            await _lookup_stored_display_name(
+                store, session_type="private", session_id=sid, user_id=self_id,
+            )
         )
     if nick:
         _BOT_GLOBAL_NICKNAME[self_id] = nick
@@ -142,6 +148,29 @@ async def resolve_bot_sender(
             _BOT_SENDER_CACHE.clear()
         _BOT_SENDER_CACHE[cache_key] = (now, self_id, nick, None)
     return self_id, nick or None, None
+
+
+async def resolve_bot_display_name(
+    bot: Any | None,
+    *,
+    session_type: str,
+    session_id: int,
+    store: SessionStore | None = None,
+    fallback: str = "",
+) -> str:
+    """Return the bot's real display name (group card > nickname > fallback/QQ)."""
+    sender_uid, sender_nick, sender_card = await resolve_bot_sender(
+        bot,
+        session_type=session_type,
+        session_id=session_id,
+        store=store,
+    )
+    name = (sender_card or sender_nick) if session_type == "group" else (sender_nick or sender_card)
+    if name:
+        return name
+    if fallback:
+        return fallback
+    return str(sender_uid) if sender_uid is not None else ""
 
 
 class MissingReceipt(RuntimeError):

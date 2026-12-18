@@ -51,6 +51,28 @@ OFFICIAL_QQ_SERVICE_UINS: frozenset[int] = frozenset(
 )
 
 
+PLACEHOLDER_BOT_NICKNAMES: frozenset[str] = frozenset({"QQBot"})
+_INVISIBLE_NAME_CHARS = "\u200b\u200c\u200d\ufeff"
+
+
+def normalize_display_name(value: object) -> str:
+    """Trim Unicode whitespace (including full-width spaces) and zero-width chars."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    while text and (text[0].isspace() or text[0] in _INVISIBLE_NAME_CHARS):
+        text = text[1:]
+    while text and (text[-1].isspace() or text[-1] in _INVISIBLE_NAME_CHARS):
+        text = text[:-1]
+    return text
+
+
+def normalize_bot_display_name(value: object) -> str:
+    """Normalize a bot display name and drop known gateway placeholder nicknames."""
+    name = normalize_display_name(value)
+    return "" if name in PLACEHOLDER_BOT_NICKNAMES else name
+
+
 def is_official_qq_bot(user_id: int | str | None) -> bool:
     """Return True if user_id is a Tencent official QQ bot or service notification account."""
     try:

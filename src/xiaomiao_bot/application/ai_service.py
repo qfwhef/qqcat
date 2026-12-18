@@ -37,13 +37,14 @@ from ..core.constants import (
     CFG_PROMPT_LOGIC_PRIVATE,
     CFG_PROMPT_SUMMARY_SYSTEM,
     is_official_qq_bot,
+    normalize_bot_display_name,
 )
 from ..core.logging import get_logger
 from ..domain.models import GeneratedReply
 from ..infrastructure.image_cache_store import ImageCacheStore
 from ..infrastructure.runtime_config_store import RuntimeConfigStore
 from ..infrastructure.session_store import SessionStore, normalize_display_name
-from .delivery import bot_sender_kwargs, resolve_bot_sender
+from .delivery import bot_sender_kwargs, resolve_bot_display_name, resolve_bot_sender
 from ..tools import ToolRegistry
 
 logger = get_logger("AI服务")
@@ -360,12 +361,23 @@ class AIService:
         if context is None:
             return None
         history, summary = context
+        bot_display_name = ""
+        bot_self_id = str(getattr(bot, "self_id", "") or "").strip() if bot is not None else ""
+        if bot is not None:
+            scope = self.session_store.get_scope(event)
+            bot_display_name = await resolve_bot_display_name(
+                bot,
+                session_type=scope.session_type,
+                session_id=scope.session_id,
+                store=self.session_store,
+            )
         quote_catalog, quote_ref_map, default_reply_id = await self._build_quote_context(
             event,
             context_msg=context_msg,
             user_name=user_name,
             is_private=is_private,
             is_poke=is_poke,
+            bot_display_name=bot_display_name,
         )
         await self.maybe_summarize_memory(event)
         use_model = (self.runtime_config_store.get_vision_model() if prepared_image_urls
@@ -388,6 +400,8 @@ class AIService:
                     quote_catalog=quote_catalog,
                     is_private=is_private,
                     default_reply_enabled=bool(default_reply_id),
+                    bot_display_name=bot_display_name,
+                    bot_self_id=bot_self_id,
                 ),
             }
         ]
@@ -842,6 +856,8 @@ class AIService:
         quote_catalog: str = "",
         is_private: bool = False,
         default_reply_enabled: bool = False,
+        bot_display_name: str = "",
+        bot_self_id: str = "",
     ) -> str:
         quote_section = ""
         if quote_catalog:
@@ -869,9 +885,20 @@ class AIService:
                 "- 严禁在回复正文中解释或暴露 `[quote:...]` 标记，不要编造不存在的编号。\n"
                 f"【近期可引用消息】\n{quote_catalog}"
             )
+        identity_hint = ""
+        if bot_display_name:
+            qq_suffix = (
+                f"（QQ号：{bot_self_id}）"
+                if bot_self_id and bot_display_name != bot_self_id
+                else ""
+            )
+            identity_hint = (
+                f"\n你当前在该会话中的 QQ 显示昵称/群名片是「{bot_display_name}」{qq_suffix}；"
+                "消息记录中 @ 或拍一拍该昵称时，指的都是你本人。"
+            )
         return (
             f"【长期记忆摘要】\n{self.format_summary_memory(summary)}\n\n"
-            f"【会话场景】\n{logic_prompt}\n\n"
+            f"【会话场景】\n{logic_prompt}{identity_hint}\n\n"
             f"【你的性格】\n{base_prompt}\n\n"
             "【运行边界】\n"
             "你正在 QQ 机器人聊天环境中回复普通用户，"
@@ -899,6 +926,7 @@ class AIService:
         user_name: str,
         is_private: bool,
         is_poke: bool,
+        bot_display_name: str = "",
     ) -> tuple[str, dict[str, str], str | None]:
         raw_current_id = getattr(event, "message_id", None)
         current_mid = (
@@ -933,8 +961,13 @@ class AIService:
                 continue
             role = str(row.get("role") or "user")
             if role == "assistant":
-                role_label = "小喵"
-                speaker = "小喵"
+                role_label = "你"
+                speaker = (
+                    normalize_bot_display_name(row.get("sender_card"))
+                    or normalize_bot_display_name(row.get("sender_nickname"))
+                    or bot_display_name
+                    or "自己"
+                )
             else:
                 role_label = "用户"
                 speaker = (

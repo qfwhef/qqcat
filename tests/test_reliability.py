@@ -24,6 +24,7 @@ from xiaomiao_bot.application.delivery import (
     clear_bot_sender_cache,
     deliver_reply,
     is_bot_ready,
+    resolve_bot_display_name,
     resolve_bot_sender,
 )
 from xiaomiao_bot.domain.models import GeneratedReply, SummaryState
@@ -705,19 +706,22 @@ class PokeAndQuoteTests(unittest.IsolatedAsyncioTestCase):
                 "group_id": 666,
                 "target_user_id": 123456,
                 "echo_received": True,
-                "poke_text": "“小喵”捏了捏“Alice”的小肚子",
+                "poke_text": "“啾比啾比”捏了捏“Alice”的小肚子",
                 "target_name": "Alice",
                 "action": "捏了捏",
                 "suffix": "的小肚子",
             },
         )
-        # Self-poke echo is persisted after tool row (no race) as assistant with persona text & real bot sender.
+        # Incoming poke and self-poke echo both use the bot's real display name, persisted after tool row.
         ai.session_store.append_user_message.assert_called_once()
+        incoming_text = ai.session_store.append_user_message.call_args.args[1]
+        self.assertIn("“Alice”戳了戳“啾比啾比”", incoming_text)
+        self.assertNotIn("小喵", incoming_text)
         self.assertEqual(
             write_order,
             [
                 "tool:poke_user",
-                "assistant:[拍一拍] “小喵”捏了捏“Alice”的小肚子",
+                "assistant:[拍一拍] “啾比啾比”捏了捏“Alice”的小肚子",
                 "assistant:嘿嘿捏到小肚子啦喵",
             ],
         )
@@ -751,7 +755,7 @@ class PokeAndQuoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(SessionStore.get_scope(priv_event).session_type, "private")
         self.assertEqual(SessionStore.get_scope(priv_event).session_id, 123456)
         self.assertEqual(priv_event.sender.nickname, "123456")
-        self.assertEqual(priv_text, "[拍一拍] “小喵”拍了拍“123456”")
+        self.assertEqual(priv_text, "[拍一拍] “啾比啾比”拍了拍“123456”")
         self.assertEqual(priv_kwargs["sender_user_id"], 999888)
         self.assertEqual(priv_kwargs["sender_nickname"], "啾比啾比")
 
@@ -861,3 +865,119 @@ class PokeAndQuoteTests(unittest.IsolatedAsyncioTestCase):
         ai.session_store.append_user_message.assert_not_called()
         ai._create_completion_with_audit.assert_not_awaited()
         bot.send.assert_not_awaited()
+
+    async def test_bot_mention_reply_and_quote_catalog_use_real_bot_name(self):
+        ai = make_ai()
+        ai.tools = self._make_registry()
+        ai.session_store.get_recent_quotable_messages.return_value = [
+            {
+                "id": 10,
+                "platform_message_id": "2001",
+                "role": "assistant",
+                "sender_user_id": 999888,
+                "sender_card": None,
+                "sender_nickname": "QQBot",
+                "content_text": "上一条回复",
+            }
+        ]
+        captured_prompts: list[str] = []
+
+        async def fake_completion(event, messages, **kwargs):
+            captured_prompts.append(str(messages[0]["content"]))
+            return Obj(choices=[Obj(message=Obj(content="收到啦", tool_calls=[]))])
+
+        ai._create_completion_with_audit = AsyncMock(side_effect=fake_completion)
+        commands = CommandService(ai.session_store, 100)
+        service = ChatService(ai.parser, ai.session_store, commands, ai)
+        bot = Obj(
+            self_id="999888",
+            call_api=AsyncMock(return_value=None),
+            send=AsyncMock(return_value={"message_id": 3201}),
+            get_group_member_info=AsyncMock(
+                side_effect=lambda group_id, user_id, no_cache=False: (
+                    {"card": "", "nickname": "测试昵称"} if user_id == 999888 else {"card": "成员A"}
+                )
+            ),
+        )
+
+        # 1. @bot + reply to bot message (gateway placeholder QQBot) uses real bot nickname everywhere.
+        event = Obj(
+            group_id=666,
+            user_id=123456,
+            message_id=6001,
+            self_id="999888",
+            is_tome=lambda: True,
+            reply=Obj(
+                message_id=2001,
+                raw_message="上一条回复",
+                sender={"user_id": 999888, "nickname": "QQBot", "card": ""},
+            ),
+            message=Message(MessageSegment.at(999888) + MessageSegment.text(" 你好呀")),
+            sender=Obj(card="成员A", nickname="成员A"),
+        )
+        await service.handle_event(bot, event)
+        stored_content = ai.session_store.append_user_message.call_args.args[1]
+        self.assertIn("@测试昵称", stored_content)
+        self.assertIn("[回复消息 [测试昵称] 上一条回复]", stored_content)
+        self.assertNotIn("@小喵", stored_content)
+        self.assertNotIn("QQBot", stored_content)
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertIn("#1 [你] 测试昵称: 上一条回复", captured_prompts[0])
+        self.assertIn("「测试昵称」（QQ号：999888）", captured_prompts[0])
+        self.assertNotIn("[小喵]", captured_prompts[0])
+
+        # 2. Leading @real_bot_name is stripped before command parsing (/poke).
+        cmd_event = Obj(
+            group_id=666,
+            user_id=123456,
+            message_id=6002,
+            self_id="999888",
+            is_tome=lambda: True,
+            reply=None,
+            message=Message(MessageSegment.at(999888) + MessageSegment.text(" /poke 222333")),
+            sender=Obj(card="成员A", nickname="成员A"),
+        )
+        await service.handle_event(bot, cmd_event)
+        bot.call_api.assert_awaited_once_with("send_poke", user_id=222333, group_id=666)
+
+        # 3. Group placeholder QQBot is ignored and falls back to QQ (not "QQBot") when cache is empty.
+        clear_bot_sender_cache()
+        ai.session_store.get_latest_sender_display_name.return_value = "QQBot"
+        placeholder_bot = Obj(
+            self_id="999888",
+            get_group_member_info=AsyncMock(return_value={"card": "", "nickname": "QQBot"}),
+        )
+        self.assertEqual(
+            await resolve_bot_display_name(
+                placeholder_bot, session_type="group", session_id=777, store=ai.session_store
+            ),
+            "999888",
+        )
+
+        # 4. SessionStore reply metadata drops QQBot and assistant row avoids hardcoded 小喵 fallback.
+        store = SessionStore()
+        scope = SessionStore.get_scope(event)
+        store._find_message_by_platform_id = Mock(
+            return_value={
+                "role": "assistant",
+                "sender_user_id": 999888,
+                "sender_card": None,
+                "sender_nickname": None,
+                "content_text": "上一条回复",
+            }
+        )
+        store.get_latest_sender_display_name = Mock(return_value="测试昵称")
+        meta = store._extract_reply_metadata(event, scope)
+        self.assertEqual(meta["quoted_sender_nickname"], "测试昵称")
+        row = store._build_assistant_message_row(
+            event,
+            scope,
+            "新回复",
+            model_name="mock",
+            platform_message_id="6003",
+            reply_to_message_id="2001",
+            sender_user_id=999888,
+            sender_nickname="测试昵称",
+            sender_card="测试昵称",
+        )
+        self.assertEqual(row[14], "测试昵称")
